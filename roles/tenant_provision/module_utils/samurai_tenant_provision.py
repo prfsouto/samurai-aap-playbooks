@@ -52,8 +52,19 @@ def _text(name: str, value: object) -> str:
     return value
 
 
-def validate_tenant(*, internal_id: str, slug: str, environment: str, name: str, admin_email: str, admin_full_name: str) -> dict:
-    """The tenant file document, in the closed schema of the tenants repository, or a refusal."""
+INITIAL_ACCESS_MODES = frozenset({"password", "invite"})
+
+
+def validate_tenant(
+    *, internal_id: str, slug: str, environment: str, name: str, admin_email: str, admin_full_name: str, initial_access: str = "password"
+) -> dict:
+    """The tenant file document, in the closed schema of the tenants repository, or a refusal.
+
+    ``initial_access`` is how the administrator first gets in (ADR 0036). ``password`` is the default and yields the SAME document
+    as before this option existed, byte for byte; ``invite`` creates the administrator without a password and turns on the invite
+    page of that tenant, which is what the schema requires for it."""
+    if initial_access not in INITIAL_ACCESS_MODES:
+        raise ProvisionError("tenant_initial_access must be one of " + ", ".join(sorted(INITIAL_ACCESS_MODES)))
     if not isinstance(internal_id, str) or not INTERNAL_ID.fullmatch(internal_id):
         raise ProvisionError("tenant_internal_id must be 16-40 lowercase hexadecimal characters")
     if not isinstance(slug, str) or not SLUG.fullmatch(slug):
@@ -66,7 +77,11 @@ def validate_tenant(*, internal_id: str, slug: str, environment: str, name: str,
         raise ProvisionError("tenant_admin_email is not a valid e-mail address")
     if any(ord(ch) < 32 for ch in admin_email):
         raise ProvisionError("tenant_admin_email has a control character")
-    return {"tenantName": name, "admin": {"orgName": name, "email": admin_email, "fullName": full_name}}
+    admin = {"orgName": name, "email": admin_email, "fullName": full_name}
+    if initial_access == "password":
+        return {"tenantName": name, "admin": admin}
+    admin["initialAccess"] = initial_access
+    return {"tenantName": name, "admin": admin, "dashboard": {"accountInvites": {"enabled": "true"}}}
 
 
 def tenant_file_path(environment: str, internal_id: str) -> str:
@@ -98,7 +113,9 @@ def managed_identity(document: object) -> tuple | None:
     if not isinstance(document, dict) or not isinstance(document.get("admin"), dict):
         return None
     admin = document["admin"]
-    return document.get("tenantName"), admin.get("orgName"), admin.get("email"), admin.get("fullName")
+    # The way in is part of the identity: a file that is `password` and a request for `invite` (or the other way round) would otherwise be
+    # a quiet "nothing to commit" while the administrator already exists in the other mode. Absent means `password`, the schema default.
+    return document.get("tenantName"), admin.get("orgName"), admin.get("email"), admin.get("fullName"), str(admin.get("initialAccess") or "password")
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
