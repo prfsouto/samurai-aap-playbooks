@@ -72,6 +72,12 @@
               - replacement.instance_id != samurai_source_instance_id
             quiet: true
 
+        - name: "Install the controller interpreter on a RHEL 8 candidate before its first module"
+          ansible.builtin.include_tasks:
+            file: tasks/candidate_controller_python.yml
+          vars:
+            samurai_controller_mode: install
+
         - name: "Retain the observed candidate address"
           ansible.builtin.set_fact:
             new_ip: "{{ data_continuity_candidate_address }}"
@@ -214,6 +220,12 @@
           ansible.builtin.fail:
             msg: Candidate preparation failed; source recovery was checked separately
       always:
+        - name: "Remove the controller interpreter from a RHEL 8 candidate, so it keeps the image state"
+          ansible.builtin.include_tasks:
+            file: tasks/candidate_controller_python.yml
+          vars:
+            samurai_controller_mode: remove
+          when: samurai_controller_installed | default(false) | bool
         - name: "Remove private destination access from the execution container"
           ansible.builtin.include_tasks:
             file: tasks/campaign_destination_access_cleanup.yml
@@ -226,3 +238,16 @@
               delegate_to: localhost
         - name: "Publish the preparation outcome for this member"
           ansible.builtin.include_tasks: tasks/campaign_publish_member.yml
+        # A remoção não interrompe a limpeza do acesso privado: o resultado fica registrado e a falha
+        # é levantada por último, com motivo, depois que o acesso já foi removido.
+        - name: "Fail the stage when the controller interpreter could not be removed"
+          ansible.builtin.fail:
+            msg: >-
+              Remoção do interpretador de controle na candidata falhou:
+              {{ samurai_controller_remove.stdout | default('') }}
+              {{ samurai_controller_remove.stderr | default('') }}
+              {{ samurai_controller_remove.msg | default('') }}
+          when: >-
+            samurai_controller_remove is defined and
+            (samurai_controller_remove.failed | default(false) | bool or
+             samurai_controller_remove.unreachable | default(false) | bool)

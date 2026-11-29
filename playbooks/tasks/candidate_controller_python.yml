@@ -1,0 +1,87 @@
+---
+# Interpretador de controle da candidata RHEL 8 (D43). A Golden RHEL 8.10 não tem python3.12, e o
+# Ansible 2.21 precisa dele no alvo para rodar módulos. Instala e remove só por `raw`, que não
+# depende de Python. Os comandos são os de shared/rhel8_controller_interpreter.py
+# (CONTROLLER_INSTALL_COMMANDS); tests/test_campaign_candidate_controller_python.py mantém os dois iguais.
+#
+# Entrada: samurai_controller_mode = install | remove, e replacement.hostname.
+# Só entra no RHEL 8 (release 8.x). Windows e RHEL 9 não recebem nenhuma tarefa de instalação.
+
+- name: "Read the candidate release without Python"
+  ansible.builtin.raw: "cat /etc/redhat-release 2>/dev/null || true"
+  delegate_to: "{{ replacement.hostname }}"
+  register: samurai_candidate_release
+  changed_when: false
+  when:
+    - samurai_controller_mode == 'install'
+    - not (samurai_candidate_windows | bool)
+
+- name: "Select the controller interpreter only for RHEL 8 candidates"
+  ansible.builtin.set_fact:
+    samurai_candidate_rhel8: "{{ 'release 8.' in (samurai_candidate_release.stdout | default('')) }}"
+  when:
+    - samurai_controller_mode == 'install'
+    - not (samurai_candidate_windows | bool)
+
+- name: "Record that this run may leave the controller interpreter on the candidate"
+  ansible.builtin.set_fact:
+    samurai_controller_installed: true
+  when:
+    - samurai_controller_mode == 'install'
+    - samurai_candidate_rhel8 | default(false) | bool
+
+- name: "Install the controller interpreter on the RHEL 8 candidate"
+  ansible.builtin.raw: |
+    export LC_ALL=C
+    rpm -qa --qf '%{NAME}\n' | sort -u > /var/tmp/samurai-controller-before.txt || exit 1
+    sudo dnf -y --setopt=install_weak_deps=False install python3.12 || exit 1
+    rpm -qa --qf '%{NAME}\n' | sort -u > /var/tmp/samurai-controller-installed.txt || exit 1
+    rpm -q python3.12 > /dev/null || exit 1
+  delegate_to: "{{ replacement.hostname }}"
+  register: samurai_controller_install
+  when:
+    - samurai_controller_mode == 'install'
+    - samurai_candidate_rhel8 | default(false) | bool
+
+- name: "Point the candidate module runs at the controller interpreter"
+  ansible.builtin.add_host:
+    name: "{{ replacement.hostname }}"
+    ansible_python_interpreter: /usr/bin/python3.12
+  when:
+    - samurai_controller_mode == 'install'
+    - samurai_candidate_rhel8 | default(false) | bool
+
+# Remove só o resíduo que a instalação do python3.12 acrescentou (installed - before). Pacotes que
+# outras etapas instalaram depois da captura (ex.: telegraf do bootstrap) não entram na lista.
+# ignore_errors/ignore_unreachable: o resultado fica registrado e a falha é levantada no fim do
+# always, depois que a limpeza do acesso privado já rodou (campaign_prepare.yml).
+- name: "Remove only the python3.12 residue from the candidate, and prove it is gone"
+  ansible.builtin.raw: |
+    export LC_ALL=C
+    set -eu
+    S=/var/tmp/samurai-controller-
+    if [ ! -f "${S}before.txt" ]; then echo 'controle: nada instalado nesta candidata'; exit 0; fi
+    [ -f "${S}installed.txt" ] || : > "${S}installed.txt"
+    comm -13 "${S}before.txt" "${S}installed.txt" > "${S}remove.txt"
+    : > "${S}dependents.txt"
+    while read -r p; do
+      sudo dnf -q --noplugins --disablerepo='*' repoquery --installed --whatrequires "$p" --qf '%{name}' < /dev/null > "${S}dep-one.txt" || { echo "controle: dnf repoquery falhou: $p"; exit 1; }
+      cat "${S}dep-one.txt" >> "${S}dependents.txt"
+    done < "${S}remove.txt"
+    sort -u "${S}dependents.txt" > "${S}dependents-sorted.txt"
+    if [ -n "$(comm -23 "${S}dependents-sorted.txt" "${S}remove.txt")" ]; then echo "controle: dependente fora do residuo: $(comm -23 "${S}dependents-sorted.txt" "${S}remove.txt" | tr '\n' ' ')"; exit 1; fi
+    if [ -s "${S}remove.txt" ]; then xargs -r sudo dnf -y --noautoremove remove < "${S}remove.txt" || exit 1; fi
+    sudo dnf -y clean all || exit 1
+    sudo rm -rf /var/cache/dnf
+    rpm -qa --qf '%{NAME}\n' | sort -u > "${S}now.txt"
+    if grep -q '^python3\.12' "${S}now.txt"; then echo 'controle: python3.12 ainda instalado'; exit 1; fi
+    if [ -n "$(comm -12 "${S}remove.txt" "${S}now.txt")" ]; then echo "controle: residuo ainda instalado: $(comm -12 "${S}remove.txt" "${S}now.txt" | tr '\n' ' ')"; exit 1; fi
+    if [ -n "$(comm -23 "${S}before.txt" "${S}now.txt")" ]; then echo "controle: pacote do estado anterior ausente: $(comm -23 "${S}before.txt" "${S}now.txt" | tr '\n' ' ')"; exit 1; fi
+    rm -f "${S}before.txt" "${S}installed.txt" "${S}now.txt" "${S}remove.txt" "${S}dependents.txt" "${S}dependents-sorted.txt" "${S}dep-one.txt"
+  delegate_to: "{{ replacement.hostname }}"
+  register: samurai_controller_remove
+  ignore_errors: true
+  ignore_unreachable: true
+  when:
+    - samurai_controller_mode == 'remove'
+    - samurai_controller_installed | default(false) | bool

@@ -34,9 +34,46 @@
     ansible_shell_type: "{{ 'powershell' if samurai_candidate_windows | bool else 'sh' }}"
     ansible_ssh_private_key_file: "{{ data_continuity_candidate_key_file | default(omit, true) }}"
 
-- name: "Wait for candidate access"
+# Windows: o ping do wait_for_connection roda pelo PowerShell, sem Python.
+- name: "Wait for Windows candidate access"
   ansible.builtin.wait_for_connection:
     connect_timeout: 10
     sleep: 5
     timeout: 600
   delegate_to: "{{ replacement.hostname }}"
+  when: samurai_candidate_windows | bool
+
+# Linux: o ping do wait_for_connection exige Python no alvo, que a Golden RHEL 8 não tem.
+# A porta 22 e um raw de teste provam o acesso sem depender de interpretador.
+# Teto total de 600 s, igual ao do wait_for_connection que substitui: 300 s de porta + 60 x 5 s de raw.
+- name: "Wait for the Linux candidate SSH port"
+  ansible.builtin.wait_for:
+    host: "{{ data_continuity_candidate_address }}"
+    port: 22
+    timeout: 300
+  delegate_to: localhost
+  when: not (samurai_candidate_windows | bool)
+
+# Erro de transporte transitório (reset de SSH logo após a porta abrir) não passa pelo until: por isso
+# ignore_unreachable e o until sobre o rc. Erro persistente (ex.: autenticação) esgota as tentativas
+# e cai na tarefa de falha abaixo, que mostra a mensagem real do último erro.
+- name: "Wait for Linux candidate access without Python"
+  ansible.builtin.raw: "true"
+  delegate_to: "{{ replacement.hostname }}"
+  register: data_continuity_candidate_ssh
+  ignore_unreachable: true
+  until: data_continuity_candidate_ssh.rc | default(1) | int == 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  when: not (samurai_candidate_windows | bool)
+
+- name: "Fail with the last real SSH error when the Linux candidate never answered"
+  ansible.builtin.fail:
+    msg: >-
+      Acesso SSH à candidata não confirmado no teto de 600 s:
+      {{ data_continuity_candidate_ssh.msg | default('sem mensagem') }}
+      {{ data_continuity_candidate_ssh.stderr | default('') }}
+  when:
+    - not (samurai_candidate_windows | bool)
+    - data_continuity_candidate_ssh.rc | default(1) | int != 0
