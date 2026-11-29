@@ -98,6 +98,11 @@ def main():
             rc, _, _ = module.run_command(['mount', '-o', 'remount,rw', '--', mount])
             if rc:
                 raise FenceRejected('Candidate write activation failed')
+
+        def make_readonly(mount):
+            rc, _, _ = module.run_command(['mount', '-o', 'remount,ro', '--', mount])
+            if rc:
+                raise FenceRejected('Candidate write block failed')
         if Path('/proc/1/comm').read_text().strip() != 'systemd':
             raise FenceRejected('Verified boot fencing requires the systemd host boot path')
         if any(value in Path('/proc/cmdline').read_text().split() for value in ('fstab=no', 'fstab=0', 'fstab=off')):
@@ -115,7 +120,7 @@ def main():
                 if any((Path(root) / name).exists() or (Path(root) / name).is_symlink()
                        for name in (unit, unit + '.d', 'mount.d')):
                     raise FenceRejected('Custom mount boot unit prevents a verified read-only boot fence')
-        filesystem = LinuxFilesystem(lambda: observed_mounts(module, azure_disks), make_writable, FstabBootFence(resolve_uuid=lambda source: resolve_boot_uuid(module, source)))
+        filesystem = LinuxFilesystem(lambda: observed_mounts(module, azure_disks), make_writable, FstabBootFence(resolve_uuid=lambda source: resolve_boot_uuid(module, source)), make_readonly)
         fence = FilesystemFence(store=journal, filesystem=filesystem,
                                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
         evidence = fence.execute(module.params['command'])

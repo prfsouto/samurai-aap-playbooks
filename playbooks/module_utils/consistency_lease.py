@@ -1,6 +1,7 @@
 """RHEL filesystem fencing with a durable, generation-scoped host journal."""
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -11,6 +12,30 @@ from pathlib import Path
 
 class FenceRejected(RuntimeError):
     pass
+
+
+CANDIDATE_RECEIPT_STATE = 'CANDIDATE_READ_ONLY'
+
+
+def candidate_receipt_digest(observation_id, job_id, state=CANDIDATE_RECEIPT_STATE):
+    """Digest do recibo do bloqueio da candidata, na mesma forma usada pelo coordenador do engine."""
+    encoded = json.dumps({'job_id': job_id, 'observation_id': observation_id, 'state': state},
+                         sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def verify_candidate_readonly_receipt(receipt):
+    """A origem só volta a gravar com a prova de que B está somente leitura.
+
+    Sem recibo, com campos extras ou faltando, ou com digest que não confere com a observação: recusa.
+    """
+    if not isinstance(receipt, dict) or set(receipt) != {'observation_id', 'job_id', 'state', 'digest'}:
+        raise FenceRejected('Candidate read-only receipt is missing or malformed')
+    observation_id, job_id = receipt['observation_id'], receipt['job_id']
+    if (not isinstance(observation_id, str) or not observation_id.strip() or len(observation_id) > 128
+            or type(job_id) is not int or job_id <= 0 or receipt['state'] != CANDIDATE_RECEIPT_STATE
+            or receipt['digest'] != candidate_receipt_digest(observation_id, job_id)):
+        raise FenceRejected('Candidate read-only receipt does not match its observation')
 
 
 class FilesystemFence:
@@ -27,6 +52,10 @@ class FilesystemFence:
         self.filesystem.validate(mounts)
         if action == 'measure_reference':
             return self.measure_reference(scope, mounts)
+        if action == 'deactivate_candidate':
+            return self.deactivate_candidate(scope, mounts)
+        if action == 'restore_source':
+            return self.restore_source(scope, mounts, command.get('parameters'))
         if action == 'inspect_candidate':
             if not all(self.filesystem.is_readonly(v['mount_point']) for v in mounts):
                 raise FenceRejected('Candidate data filesystem is writable before commit')
@@ -163,6 +192,83 @@ class FilesystemFence:
         result = self.evidence(record)
         result['evidence'] = {'measured_at': measured_at, 'volumes': volumes}
         return result
+
+    def deactivate_candidate(self, scope, mounts):
+        """Candidata B para de gravar (remount ro + fstab ro). Primeiro passo do rollback pós-commit.
+
+        Idempotente: relido com a candidata já somente leitura, confirma e devolve a mesma evidência.
+        """
+        record = self.store.read()
+        if not record or record['scope']['generation'] != scope['generation']:
+            raise FenceRejected('No matching candidate generation')
+        if record['scope']['organization_id'] != scope['organization_id']:
+            raise FenceRejected('Foreign organization owns the candidate fence')
+        if record['scope']['plan_digest'] != scope['plan_digest']:
+            raise FenceRejected('Candidate plan mismatch')
+        if record.get('volumes') != mounts:
+            raise FenceRejected('Candidate volume manifest changed')
+        if record['state'] == 'CANDIDATE_READ_ONLY':
+            if (not self.filesystem.boot.verify(mounts)
+                    or not all(self.filesystem.is_readonly(v['mount_point']) for v in mounts)):
+                raise FenceRejected('Candidate read-only state no longer holds')
+            return self.evidence(record)
+        if record['state'] != 'CANDIDATE_WRITABLE':
+            raise FenceRejected('Candidate is not writable; there is no write authority to block')
+        if record['boot_id'] != self.boot_id:
+            raise FenceRejected('Host reboot invalidated the candidate write activation')
+        self.filesystem.boot.protect(mounts, self.filesystem.boot.capture(mounts))
+        for volume in mounts:
+            self.filesystem.make_readonly(volume['mount_point'])
+        if (not self.filesystem.boot.verify(mounts)
+                or not all(self.filesystem.is_readonly(v['mount_point']) for v in mounts)):
+            raise FenceRejected('Candidate read-only fence was not confirmed')
+        record['state'] = 'CANDIDATE_READ_ONLY'
+        record['scope'] = scope
+        self.store.write(record)
+        return self.evidence(record)
+
+    def restore_source(self, scope, mounts, parameters=None):
+        """Devolve a escrita à origem (fstab rw + thaw). Só roda com a lease TRANSFERRED.
+
+        Ação distinta do release_abort, que continua recusando TRANSFERRED. Exige o recibo
+        do bloqueio de B no próprio comando: sem ele, a origem não volta a gravar.
+        """
+        verify_candidate_readonly_receipt(
+            parameters.get('candidate_readonly_receipt') if isinstance(parameters, dict) else None)
+        record = self.store.read()
+        if not record or record['scope']['generation'] != scope['generation']:
+            raise FenceRejected('No matching fence generation')
+        if record['scope']['organization_id'] != scope['organization_id']:
+            raise FenceRejected('Foreign organization owns the source fence')
+        if record['scope']['plan_digest'] != scope['plan_digest']:
+            raise FenceRejected('Source fence plan mismatch')
+        if record.get('volumes') != mounts:
+            raise FenceRejected('Source fence volume manifest changed')
+        if record['state'] == 'RELEASED':
+            for volume in mounts:
+                self.filesystem.confirm_writable(volume['mount_point'])
+            return self.evidence(record)
+        if record['state'] not in ('TRANSFERRED', 'RELEASING'):
+            raise FenceRejected('Source fence was not transferred; rollback cannot restore its writes')
+        if record['boot_id'] != self.boot_id:
+            raise FenceRejected('Host reboot invalidated the transferred source fence')
+        # RELEASING é retomada de uma tentativa interrompida: o fluxo abaixo é idempotente.
+        record['state'] = 'RELEASING'
+        self.store.write(record)
+        # Mesma regra do release: com boot somente leitura não há congelamento a desfazer, é remount rw.
+        if record.get('protection') == 'boot_read_only':
+            for volume in mounts:
+                self.filesystem.make_writable(volume['mount_point'])
+        else:
+            for mount in record['frozen']:
+                self.filesystem.thaw(mount)
+        for volume in mounts:
+            self.filesystem.confirm_writable(volume['mount_point'])
+        self.filesystem.boot.restore(record['boot_entries'])
+        record['state'] = 'RELEASED'
+        record['scope'] = scope
+        self.store.write(record)
+        return self.evidence(record)
 
     def _boot_read_only_holds(self, mounts):
         return self.filesystem.boot.verify(mounts) and all(
@@ -315,9 +421,10 @@ class Journal:
 
 
 class LinuxFilesystem:
-    def __init__(self, observe, make_writable=None, boot=None):
+    def __init__(self, observe, make_writable=None, boot=None, make_readonly=None):
         self.observe = observe
         self.make_writable = make_writable
+        self.make_readonly = make_readonly
         self.mutations = 0
         self.devices = {}
         self.boot = boot

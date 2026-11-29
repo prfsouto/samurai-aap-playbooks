@@ -15,8 +15,8 @@
   gather_facts: false
   become: "{{ samurai_consistency_command.parameters.platform | default('linux') != 'windows_server' }}"
   vars:
-    # Ações que rodam NA candidata (aap_consistency.py: inspect_candidate, activate_candidate).
-    samurai_on_candidate: "{{ samurai_consistency_command.scope.action in ['inspect_candidate', 'activate_candidate'] }}"
+    # Ações que rodam NA candidata (aap_consistency.py: inspect_candidate, activate_candidate, deactivate_candidate).
+    samurai_on_candidate: "{{ samurai_consistency_command.scope.action in ['inspect_candidate', 'activate_candidate', 'deactivate_candidate'] }}"
   tasks:
     - name: Run the Linux consistency action under a verified interpreter
       block:
