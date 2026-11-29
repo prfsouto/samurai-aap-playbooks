@@ -25,8 +25,9 @@
 
 - name: "[cutover] Resolve cutover inputs"
   ansible.builtin.set_fact:
-    cutover_use_lb: "{{ cutover_lb_target_group | length > 0 }}"
-    cutover_use_dns: "{{ cutover_dns_record | length > 0 }}"
+    # `(X or '')` no ponto de uso: o vazio do REE ("") pode virar None no ansible-core do EE (2.21).
+    cutover_use_lb: "{{ (cutover_lb_target_group or '') | length > 0 }}"
+    cutover_use_dns: "{{ (cutover_dns_record or '') | length > 0 }}"
     cutover_new_instance_id: "{{ instance_id | default('', true) | string }}"
     cutover_old_instance_id: "{{ old_server.instance_id | default('', true) | string }}"
     cutover_new_ip: "{{ new_ip | default('', true) | string }}"
@@ -36,13 +37,13 @@
   ansible.builtin.assert:
     that:
       - cutover_use_lb or cutover_use_dns
-      - not cutover_use_lb or cutover_new_instance_id | length > 0
-      - not cutover_use_dns or (cutover_dns_zone | length > 0 and cutover_new_ip | length > 0)
+      - not cutover_use_lb or (cutover_new_instance_id or '') | length > 0
+      - not cutover_use_dns or ((cutover_dns_zone or '') | length > 0 and (cutover_new_ip or '') | length > 0)
     fail_msg: >-
       Refusing to cutover: lb_target_group={{ cutover_use_lb }}
-      instance_id={{ cutover_new_instance_id | length > 0 }}
-      dns_record={{ cutover_use_dns }} dns_zone={{ cutover_dns_zone | length > 0 }}
-      new_ip={{ cutover_new_ip | length > 0 }}. Configure a target group or a DNS
+      instance_id={{ (cutover_new_instance_id or '') | length > 0 }}
+      dns_record={{ cutover_use_dns }} dns_zone={{ (cutover_dns_zone or '') | length > 0 }}
+      new_ip={{ (cutover_new_ip or '') | length > 0 }}. Configure a target group or a DNS
       record, with the identity it needs.
     quiet: true
   tags: [cutover]

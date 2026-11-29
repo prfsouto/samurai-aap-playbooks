@@ -1,9 +1,10 @@
 ---
-cutover_enabled: "{{ cutover.enabled | default(samurai_cutover_enabled) | default(false) }}"
-cutover_strategy: "{{ cutover.strategy | default(samurai_cutover_strategy) | default('manual') }}"
-cutover_drain_timeout: "{{ cutover.drain_timeout | default(samurai_cutover_drain_timeout) | default(120) }}"
-cutover_lb_target_group: "{{ cutover.lb_target_group | default('') }}"
-cutover_dns_zone: "{{ cutover.dns_zone | default('') }}"
-cutover_dns_record: "{{ cutover.dns_record | default('') }}"
-cutover_target_healthy_timeout: "{{ cutover.target_healthy_timeout | default(300) }}"
-cutover_dns_wait_timeout: "{{ cutover.dns_wait_timeout | default(300) }}"
+cutover_enabled: "{{ cutover.enabled | default(samurai_cutover_enabled) | default(false, true) }}"
+cutover_strategy: "{{ cutover.strategy | default(samurai_cutover_strategy) | default('manual', true) }}"
+# `null` no payload do REE significa "ausente": só 0 é valor válido (sem espera), por isso não usa default(..., true).
+cutover_drain_timeout: "{{ cutover.drain_timeout if (cutover.drain_timeout is defined and cutover.drain_timeout is not none) else (samurai_cutover_drain_timeout | default(120, true)) }}"
+cutover_lb_target_group: "{{ cutover.lb_target_group | default('', true) }}"
+cutover_dns_zone: "{{ cutover.dns_zone | default('', true) }}"
+cutover_dns_record: "{{ cutover.dns_record | default('', true) }}"
+cutover_target_healthy_timeout: "{{ cutover.target_healthy_timeout if (cutover.target_healthy_timeout is defined and cutover.target_healthy_timeout is not none) else 300 }}"
+cutover_dns_wait_timeout: "{{ cutover.dns_wait_timeout if (cutover.dns_wait_timeout is defined and cutover.dns_wait_timeout is not none) else 300 }}"
