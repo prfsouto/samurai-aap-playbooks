@@ -18,7 +18,7 @@
 
 - name: "Select the controller interpreter only for RHEL 8 candidates"
   ansible.builtin.set_fact:
-    samurai_candidate_rhel8: "{{ 'release 8.' in (samurai_candidate_release.stdout | default('')) }}"
+    samurai_candidate_rhel8: "{{ (samurai_candidate_release.stdout | default('')) | regex_search('^Red Hat Enterprise Linux (.* )?release 8[.]') is not none }}"
   when:
     - samurai_controller_mode == 'install'
     - not (samurai_candidate_windows | bool)
