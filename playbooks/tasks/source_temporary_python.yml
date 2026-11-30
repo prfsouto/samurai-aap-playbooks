@@ -1,0 +1,385 @@
+# Mensagens de falha deste arquivo chegam à tela do produto: ficam em inglês.
+# Interpretador temporário da ORIGEM RHEL 8 sem Python 3.9/3.11 aceito (D90 saída 3b; D91 vida da pausa; S2 reuso seguro).
+# Nada é instalado no alvo: o python3.12 e as dependências que faltam são baixados com
+# `dnf install --downloadonly` para um diretório isolado, verificados com `rpm -K` (assinatura
+# pelas chaves JÁ importadas na origem; nenhuma chave é importada) e extraídos com rpm2cpio|cpio.
+# O caminho é determinístico por pausa: /var/tmp/samurai-consistency.<org>-<execução>-<plano>-<geração>.
+# S2: um diretório existente só é reusado depois de provar dono, modo e conteúdo; nada dele é executado
+# antes dessa prova. Diretório recusado é removido e recriado com mkdir atômico (sem -p).
+# A remoção é decidida no always (tasks/source_temporary_python_cleanup.yml), pelo estado do journal.
+# B1b/B1c: o descongelamento de emergência na liberação só roda com journal HELD/ACQUIRING/RELEASING
+# e geração igual à do comando; em qualquer outro caso não descongela e diz o motivo.
+# Entrada: samurai_pause_dir, samurai_pause_id, samurai_pause_action_release (data_consistency.yml).
+
+- name: "Source temporary interpreter: validate the pause identifier and the directory before any use"
+  ansible.builtin.assert:
+    that:
+      - samurai_pause_id | regex_search('^[A-Za-z0-9_-]{1,64}$') is not none
+      - samurai_pause_dir | regex_search('^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$') is not none
+    fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: identificador da pausa inválido para caminho temporário."
+    quiet: true
+
+- name: "Source temporary interpreter: block/rescue around the preparation"
+  block:
+    - name: "Source temporary interpreter: record the directory as soon as its path is known"
+      ansible.builtin.set_fact:
+        samurai_source_interpreter_evidence:
+          mode: temporary_isolated
+          path: "{{ samurai_pause_dir }}"
+          reused: false
+          removed: false
+          kept_for_release: false
+          reuse_rejected_reason: ""
+          # Limite conhecido (M3): o dnf escreve fora do diretório temporário. Não altera o banco RPM.
+          dnf_writes_outside_directory: ["/var/log/dnf*", "/var/lib/dnf"]
+
+    # R2: sem sticky bit em /var/tmp qualquer usuário troca o diretório entre a inspeção e o uso. Falha antes de tudo.
+    - name: "Source temporary interpreter: require the sticky bit on /var/tmp before any use of the directory"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        m=$(stat -c %a /var/tmp 2>/dev/null) || m=""
+        case "$m" in
+          [1357]???) echo "sticky:$m" ;;
+          *) echo "/var/tmp sem sticky bit (modo ${m:-desconhecido}; esperado 1777)"; exit 1 ;;
+        esac
+      register: samurai_var_tmp_sticky
+      changed_when: false
+      failed_when: false
+
+    - name: "Source temporary interpreter: stop when /var/tmp has no sticky bit"
+      ansible.builtin.assert:
+        that:
+          - samurai_var_tmp_sticky.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_var_tmp_sticky.stdout | default('') | trim) or 'sticky bit de /var/tmp não verificado' }}."
+        quiet: true
+
+    - name: "Source temporary interpreter: reuse the directory of this pause when its wrapper still validates"
+      # Ordem obrigatória no raw: (1) inspeção sem executar nada; (2) só se OK, o wrapper roda.
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "REJECTED: caminho fora da guarda"; exit 0; }
+        if [ ! -e "$D" ] && [ ! -L "$D" ]; then echo ABSENT; exit 0; fi
+        if [ -L "$D" ]; then echo "REJECTED: o caminho é link simbólico"; exit 0; fi
+        if [ ! -d "$D" ]; then echo "REJECTED: o caminho não é diretório"; exit 0; fi
+        set -- $(stat -c '%u %g %a' -- "$D")
+        if [ "$1" != 0 ] || [ "$2" != 0 ] || [ "$3" != 700 ]; then echo "REJECTED: dono:grupo modo $1:$2 $3 (esperado 0:0 700)"; exit 0; fi
+        if [ -n "$(find "$D" -xdev \( ! -user 0 -o \( ! -type l -perm /022 \) \) -print -quit)" ]; then echo "REJECTED: há componente de outro usuário, ou gravável por grupo/outros"; exit 0; fi
+        if [ -n "$(find "$D" -xdev -type l -lname '/*' -print -quit)" ]; then echo "REJECTED: há link simbólico absoluto dentro do diretório"; exit 0; fi
+        for f in "$D/python3.12" "$D/root/usr/bin/python3.12"; do
+          if [ -L "$f" ] || [ ! -f "$f" ]; then echo "REJECTED: $f não é arquivo regular"; exit 0; fi
+          set -- $(stat -c '%u %a' -- "$f")
+          g=$(( ($2 / 10) % 10 )); o=$(( $2 % 10 ))
+          if [ "$1" != 0 ] || [ $((g & 2)) -ne 0 ] || [ $((o & 2)) -ne 0 ]; then echo "REJECTED: $f dono $1 modo $2"; exit 0; fi
+        done
+        if [ "$("$D/python3.12" -c 'import sys; print(tuple(sys.version_info[:2]))' 2>/dev/null)" = "(3, 12)" ]; then
+          echo REUSED
+        else
+          echo "NOT_REUSABLE: o wrapper não executou Python (3, 12)"
+        fi
+      register: samurai_pause_reuse
+      changed_when: false
+      failed_when: false
+
+    - name: "Source temporary interpreter: read the first line of the reuse inspection"
+      ansible.builtin.set_fact:
+        samurai_pause_reuse_line: "{{ ((samurai_pause_reuse.stdout | default('') | trim).splitlines() + ['UNKNOWN'])[0] }}"
+
+    - name: "Source temporary interpreter: record whether the directory was reused and why it was refused"
+      ansible.builtin.set_fact:
+        samurai_source_reused: "{{ samurai_pause_reuse_line == 'REUSED' }}"
+        samurai_reuse_rejected_reason: "{{ samurai_pause_reuse_line if (samurai_pause_reuse_line.startswith('REJECTED') or samurai_pause_reuse_line.startswith('NOT_REUSABLE')) else ('inspeção sem resultado' if samurai_pause_reuse_line == 'UNKNOWN' else '') }}"
+
+    - name: "Source temporary interpreter: write the refusal of an existing directory into the evidence"
+      ansible.builtin.set_fact:
+        samurai_source_interpreter_evidence: "{{ samurai_source_interpreter_evidence | combine({'reused': samurai_source_reused | bool, 'reuse_rejected_reason': samurai_reuse_rejected_reason}) }}"
+
+    - name: "Source temporary interpreter: check prerequisites on the RHEL 8 source"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        for c in dnf rpm rpm2cpio cpio sha256sum df awk grep find stat; do
+          command -v "$c" >/dev/null 2>&1 || { echo "falta a ferramenta $c no alvo"; exit 3; }
+        done
+        grep -Eq '^Red Hat Enterprise Linux (.* )?release 8[.]' /etc/redhat-release 2>/dev/null || { echo "o alvo não é RHEL 8"; exit 4; }
+        livre=$(df -Pk /var/tmp | awk 'NR==2 {print $4}')
+        [ "${livre:-0}" -ge 1048576 ] || { echo "menos de 1 GiB livre em /var/tmp"; exit 5; }
+      register: samurai_source_prereq
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the prerequisites are missing"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_prereq.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_source_prereq.stdout | default('') | trim) or 'pré-requisito sem motivo reportado' }}"
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: replace a directory that no longer validates"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+        if [ -e "$D" ] || [ -L "$D" ]; then rm -rf --one-file-system -- "$D" || exit 1; fi
+        mkdir -m 0700 -- "$D" 2>/dev/null || { echo "diretório reapareceu durante a criação; não reusado"; exit 1; }
+        mkdir -p "$D/rpms" "$D/dnf-cache" "$D/root" || exit 1
+      register: samurai_source_mkdir
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the directory could not be created"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_mkdir.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: diretório temporário não criado ({{ (samurai_source_mkdir.stdout | default('') | trim) or (samurai_source_mkdir.stderr | default('') | trim) }})."
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: record the RPM database before the download"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        echo "hash=$(rpm -qa | sort | sha256sum | cut -d' ' -f1) count=$(rpm -qa | wc -l) python312=$(rpm -q python3.12 2>&1 | head -n 1)"
+      register: samurai_source_rpm_before
+      changed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: require python3.12 to be absent before the download"
+      ansible.builtin.assert:
+        that:
+          - "'not installed' in samurai_source_rpm_before.stdout"
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: python3.12 já instalado na origem; o caminho temporário não se aplica."
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: download python3.12 and missing dependencies without installing"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+        if ! saida=$(dnf -y install --downloadonly --downloaddir="$D/rpms" --setopt=cachedir="$D/dnf-cache" --setopt=keepcache=0 python3.12 2>&1); then
+          echo "$saida" | tail -n 3
+          exit 1
+        fi
+        ls "$D"/rpms/python3.12-*.rpm >/dev/null 2>&1 || { echo "download sem o RPM python3.12"; exit 1; }
+      register: samurai_source_download
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the download did not produce python3.12"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_download.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_source_download.stdout | default('') | trim) or 'download falhou sem motivo reportado' }}"
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: verify the signature of every downloaded RPM with the keys already imported"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+        set -- "$D"/rpms/*.rpm
+        [ -f "$1" ] || { echo "nenhum RPM baixado"; exit 1; }
+        for r in "$D"/rpms/*.rpm; do
+          out=$(rpm -K "$r" 2>&1)
+          case "$out" in
+            *'digests signatures OK') ;;
+            *) echo "assinatura não verificada em $(basename "$r"): $out"; exit 1 ;;
+          esac
+        done
+      register: samurai_source_signatures
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when any downloaded RPM is not signed by an imported key"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_signatures.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_source_signatures.stdout | default('') | trim) or 'assinatura não verificada' }}"
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: prove the RPM database did not change during the download"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        echo "hash=$(rpm -qa | sort | sha256sum | cut -d' ' -f1) count=$(rpm -qa | wc -l) python312=$(rpm -q python3.12 2>&1 | head -n 1)"
+      register: samurai_source_rpm_after
+      changed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: fail when the RPM database or python3.12 status changed"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_rpm_after.stdout | trim == samurai_source_rpm_before.stdout | trim
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: o banco RPM da origem mudou durante o download (antes: {{ samurai_source_rpm_before.stdout | trim }}; depois: {{ samurai_source_rpm_after.stdout | trim }})."
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: extract the verified RPMs inside the isolated directory"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+        for r in "$D"/rpms/*.rpm; do
+          (cd "$D/root" && rpm2cpio "$r" | cpio -idm --quiet) || { echo "extração falhou: $(basename "$r")"; exit 1; }
+        done
+        test -x "$D/root/usr/bin/python3.12" || { echo "python3.12 não extraído"; exit 1; }
+      register: samurai_source_extract
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the RPMs could not be extracted"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_extract.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_source_extract.stdout | default('') | trim) or 'extração sem motivo reportado' }}"
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: write the wrapper that runs only the extracted python3.12"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        D="{{ samurai_pause_dir }}"
+        printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+        cat > "$D/python3.12" <<EOF
+        #!/bin/sh
+        LD_LIBRARY_PATH="$D/root/usr/lib64:$D/root/usr/lib64/python3.12"
+        export LD_LIBRARY_PATH
+        PYTHONHOME="$D/root/usr"
+        export PYTHONHOME
+        exec "$D/root/usr/bin/python3.12" "\$@"
+        EOF
+        chmod 0700 "$D/python3.12"
+      register: samurai_source_wrapper
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the wrapper could not be written"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_wrapper.rc == 0
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: wrapper não gravado no diretório temporário."
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: validate the wrapper reports Python 3.12 before any step uses it"
+      ansible.builtin.raw: "{{ samurai_pause_dir }}/python3.12 -c 'import sys; print(tuple(sys.version_info[:2]))'"
+      register: samurai_source_validate
+      changed_when: false
+      failed_when: false
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: stop when the wrapper does not run Python 3.12"
+      ansible.builtin.assert:
+        that:
+          - samurai_source_validate.rc == 0
+          - samurai_source_validate.stdout | trim == '(3, 12)'
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: o wrapper não executou Python 3.12 (saída: {{ (samurai_source_validate.stdout | default('') | trim) }} {{ (samurai_source_validate.stderr | default('') | trim) }})."
+        quiet: true
+      when: not (samurai_source_reused | bool)
+
+    - name: "Source temporary interpreter: pin the isolated python3.12 for this job"
+      ansible.builtin.set_fact:
+        ansible_python_interpreter: "{{ samurai_pause_dir }}/python3.12"
+        samurai_expected_interpreter: "{{ samurai_pause_dir }}/python3.12"
+
+  rescue:
+    # B1b: a liberação só descongela com o journal no estado e na geração certos. Demais ações só falham.
+    - name: "Source temporary interpreter: read the fence state and generation from the journal without Python"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        j=/.samurai-consistency/source.json
+        if [ ! -e "$j" ]; then echo "NONE 0"; exit 0; fi
+        s=$(grep -o '"state": "[A-Z_]*"' "$j" 2>/dev/null | head -n 1 | cut -d'"' -f4)
+        g=$(grep -o '"generation": [0-9]*' "$j" 2>/dev/null | head -n 1 | grep -o '[0-9]*$')
+        echo "${s:-UNKNOWN} ${g:-0}"
+      register: samurai_journal_read
+      changed_when: false
+      failed_when: false
+      when: samurai_pause_action_release | bool
+
+    - name: "Source temporary interpreter: decide whether the emergency unfreeze is allowed"
+      ansible.builtin.set_fact:
+        samurai_journal_state: "{{ ((samurai_journal_read.stdout | default('') | trim).split(' ') + ['UNKNOWN', '0'])[0] }}"
+        samurai_journal_generation: "{{ ((samurai_journal_read.stdout | default('') | trim).split(' ') + ['UNKNOWN', '0'])[1] }}"
+      when: samurai_pause_action_release | bool
+
+    - name: "Source temporary interpreter: set the emergency gate and the reason it stays closed"
+      ansible.builtin.set_fact:
+        samurai_emergency_allowed: "{{ samurai_journal_state in ['HELD', 'ACQUIRING', 'RELEASING'] and samurai_journal_generation == (samurai_consistency_command.scope.generation | string) }}"
+        # B1c: UNCERTAIN nunca descongela automaticamente (module_utils/consistency_lease.py: release). Mensagens em inglês.
+        samurai_emergency_block_reason: "{{ '' if (samurai_journal_state in ['HELD', 'ACQUIRING', 'RELEASING'] and samurai_journal_generation == (samurai_consistency_command.scope.generation | string)) else ('the acquisition is uncertain; it cannot be released automatically' if samurai_journal_state == 'UNCERTAIN' else ('journal state ' ~ samurai_journal_state ~ ' does not allow an emergency unfreeze' if samurai_journal_state not in ['HELD', 'ACQUIRING', 'RELEASING'] else 'journal generation ' ~ samurai_journal_generation ~ ' differs from the command generation ' ~ (samurai_consistency_command.scope.generation | string) ~ '; no emergency unfreeze')) }}"
+      when: samurai_pause_action_release | bool
+
+    - name: "Source temporary interpreter: emergency unfreeze of the release mounts without Python"
+      ansible.builtin.raw: |
+        export LC_ALL=C
+        for m in {{ samurai_consistency_command.parameters.volumes | map(attribute='mount_point') | map('quote') | join(' ') }}; do
+          if out=$(fsfreeze --unfreeze "$m" 2>&1); then
+            echo "$m|unfrozen|"
+          elif printf '%s' "$out" | grep -qi 'not frozen'; then
+            echo "$m|not_frozen|"
+          else
+            echo "$m|failed|$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+          fi
+        done
+      register: samurai_emergency_unfreeze_raw
+      changed_when: false
+      failed_when: false
+      when:
+        - samurai_pause_action_release | bool
+        - samurai_emergency_allowed | bool
+
+    - name: "Source temporary interpreter: record the emergency unfreeze result for the failure reason"
+      ansible.builtin.set_fact:
+        samurai_emergency_unfreeze:
+          allowed: true
+          mounts: "{{ samurai_consistency_command.parameters.volumes | map(attribute='mount_point') | list }}"
+          results: "{{ (samurai_emergency_unfreeze_raw.stdout | default('') | trim).splitlines() }}"
+          # M5: fsfreeze "not frozen" com proteção de boot somente leitura: a origem segue somente leitura.
+          note: "{{ 'not_frozen: se a proteção for boot somente leitura, a origem segue somente leitura; a liberação do módulo a restaura pelas entradas de boot' if 'not_frozen' in (samurai_emergency_unfreeze_raw.stdout | default('')) else '' }}"
+      when:
+        - samurai_pause_action_release | bool
+        - samurai_emergency_allowed | bool
+
+    - name: "Source temporary interpreter: record why the emergency unfreeze was not run"
+      ansible.builtin.set_fact:
+        samurai_emergency_unfreeze:
+          allowed: false
+          reason: "{{ samurai_emergency_block_reason }}"
+      when:
+        - samurai_pause_action_release | bool
+        - not (samurai_emergency_allowed | bool)
+
+    - name: "Source temporary interpreter: fail on the release path after the emergency unfreeze"
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_result.msg | default('Source has no supported Python and the temporary interpreter could not be prepared') }}.
+          Liberação de emergência por raw: {{ samurai_emergency_unfreeze.results | join(' ; ') }}.
+          {{ samurai_emergency_unfreeze.note | default('') }}
+          Ainda depende do módulo: a cerca de fstab (entradas de boot guardadas em /.samurai-consistency/source.json; não restauradas por raw).
+          Fix the source access to the package repository and run the release again; the release restores the boot entries and finishes.
+      when:
+        - samurai_pause_action_release | bool
+        - samurai_emergency_allowed | bool
+
+    - name: "Source temporary interpreter: fail on the release path without an emergency unfreeze"
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_result.msg | default('Source has no supported Python and the temporary interpreter could not be prepared') }}.
+          Descongelamento de emergência NÃO executado: {{ samurai_emergency_block_reason }}.
+          A escrita da origem não foi devolvida por esta tentativa; a liberação do módulo decide pelo estado do journal.
+      when:
+        - samurai_pause_action_release | bool
+        - not (samurai_emergency_allowed | bool)
+
+    - name: "Source temporary interpreter: fail when the action is not a release"
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg | default('Source has no supported Python and the temporary interpreter could not be prepared') }}"
+      when: not (samurai_pause_action_release | bool)

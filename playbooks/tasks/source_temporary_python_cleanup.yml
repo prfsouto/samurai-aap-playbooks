@@ -1,0 +1,52 @@
+# Destino do diretório do interpretador temporário da origem, no always (D91).
+# A decisão é pelo estado do journal da cerca (/.samurai-consistency/source.json), lido por raw:
+#   - NONE, RELEASED e CANDIDATE_* (sem pausa ativa) -> remove o diretório;
+#   - ACQUIRING, HELD, TRANSFERRED, UNCERTAIN, RELEASING ou ilegível -> mantém (kept_for_release),
+#     porque a pausa pode continuar e a liberação precisa do interpretador ou do descongelamento de emergência.
+# Não falha aqui: grava removed/kept_for_release na evidência; o assert final fica no playbook.
+# Caminho com prefixo estrito (M1); a remoção ocorre só depois dessa guarda.
+
+- name: "Source temporary interpreter: read the fence state from the journal without Python"
+  ansible.builtin.raw: |
+    export LC_ALL=C
+    D="{{ samurai_pause_dir }}"
+    printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+    j=/.samurai-consistency/source.json
+    if [ ! -e "$j" ]; then
+      s=NONE
+    else
+      s=$(grep -o '"state": "[A-Z_]*"' "$j" | head -n 1 | cut -d'"' -f4)
+      [ -n "$s" ] || s=UNKNOWN
+    fi
+    if [ -d "$D" ]; then d=yes; else d=no; fi
+    echo "$s $d"
+  register: samurai_pause_state
+  changed_when: false
+  failed_when: false
+
+- name: "Source temporary interpreter: decide whether the directory stays for the release"
+  ansible.builtin.set_fact:
+    samurai_keep_interpreter: >-
+      {{ samurai_pause_state.rc | default(1) != 0
+         or (samurai_pause_state.stdout | default('') | trim).split(' ')[0] not in ['NONE', 'RELEASED', 'CANDIDATE_WRITABLE', 'CANDIDATE_READ_ONLY'] }}
+    samurai_dir_present: "{{ 'yes' in (samurai_pause_state.stdout | default('') | trim).split(' ') }}"
+
+- name: "Source temporary interpreter: remove the directory when no pause is active"
+  ansible.builtin.raw: |
+    export LC_ALL=C
+    D="{{ samurai_pause_dir }}"
+    printf '%s' "$D" | grep -Eq '^/var/tmp/samurai-consistency\.[A-Za-z0-9_-]{1,64}$' || { echo "caminho fora da guarda"; exit 1; }
+    if [ "{{ 'yes' if samurai_keep_interpreter | bool else 'no' }}" = "yes" ]; then
+      echo kept
+      exit 0
+    fi
+    if [ -e "$D" ] || [ -L "$D" ]; then rm -rf --one-file-system -- "$D" || exit 1; fi
+    if [ -e "$D" ] || [ -L "$D" ]; then echo "diretório ainda existe"; exit 1; fi
+    echo removed
+  register: samurai_source_remove
+  changed_when: false
+  failed_when: false
+
+- name: "Source temporary interpreter: record the removal or keep result in the evidence"
+  ansible.builtin.set_fact:
+    samurai_source_interpreter_evidence: "{{ samurai_source_interpreter_evidence | combine({'removed': not (samurai_keep_interpreter | bool and samurai_dir_present | bool) and samurai_source_remove.rc | default(1) == 0, 'kept_for_release': (samurai_keep_interpreter | bool) and (samurai_dir_present | bool)}) }}"

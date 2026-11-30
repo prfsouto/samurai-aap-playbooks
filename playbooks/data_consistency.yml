@@ -17,6 +17,11 @@
   vars:
     # Ações que rodam NA candidata (aap_consistency.py: inspect_candidate, activate_candidate, deactivate_candidate).
     samurai_on_candidate: "{{ samurai_consistency_command.scope.action in ['inspect_candidate', 'activate_candidate', 'deactivate_candidate'] }}"
+    # Ações que devolvem a escrita à origem (módulo: release_abort e restore_source). Só elas usam o descongelamento de emergência.
+    samurai_pause_action_release: "{{ samurai_consistency_command.scope.action in ['release_abort', 'restore_source'] }}"
+    # D91: identificador determinístico da pausa, igual no acquire e na liberação (identity() sem a ação).
+    samurai_pause_id: "{{ samurai_consistency_command.scope.organization_id ~ '-' ~ samurai_consistency_command.scope.execution_id ~ '-' ~ samurai_consistency_command.scope.plan_id ~ '-' ~ samurai_consistency_command.scope.generation }}"
+    samurai_pause_dir: "/var/tmp/samurai-consistency.{{ samurai_pause_id }}"
   tasks:
     - name: Run the Linux consistency action under a verified interpreter
       block:
@@ -31,9 +36,10 @@
             exit 1
           register: consistency_python
           changed_when: false
+          # rc 1 na origem = sem Python aceito: não é falha, segue para o interpretador temporário (D90).
           failed_when: >-
             not (samurai_on_candidate | bool)
-            and (consistency_python.rc != 0 or consistency_python.stdout | trim not in ['/usr/bin/python3.11', '/usr/bin/python3.9'])
+            and (consistency_python.rc not in [0, 1] or (consistency_python.rc == 0 and consistency_python.stdout | trim not in ['/usr/bin/python3.11', '/usr/bin/python3.9']))
           when: samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
         - name: Record whether the target has a supported source Python
           ansible.builtin.set_fact:
@@ -46,6 +52,13 @@
           when:
             - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
             - samurai_python_found | bool
+        # Origem RHEL 8 sem 3.9/3.11 (D90 e D91): interpretador temporário isolado, reusado pela pausa.
+        - name: Prepare or reuse an isolated temporary interpreter on a RHEL 8 source without a supported Python
+          ansible.builtin.include_tasks: tasks/source_temporary_python.yml
+          when:
+            - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
+            - not (samurai_on_candidate | bool)
+            - not (samurai_python_found | bool)
         # Candidata RHEL 8 sem 3.9/3.11: interpretador de controle 3.12, só para este job (D43).
         - name: Install the controller interpreter on a RHEL 8 candidate without a supported Python
           ansible.builtin.include_tasks: tasks/candidate_controller_python.yml
@@ -96,10 +109,26 @@
         - name: Publish measured source consistency
           ansible.builtin.set_stats:
             data:
-              samurai_consistency_observation: "{{ consistency_result.consistency_observation }}"
+              samurai_consistency_observation: "{{ consistency_result.consistency_observation | combine({'source_interpreter': samurai_source_interpreter_evidence | default({'mode': ('system' if (samurai_python_found | default(false) | bool) else 'candidate_controller')}, true)}) }}"
             aggregate: false
           when: samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
-      # Remoção sempre que a instalação foi tentada, mesmo em falha; a observação já publicada não é desfeita.
+      # B2: o motivo da falha vai para um artefato do job; o adaptador do engine o lê na mensagem da exceção.
+      rescue:
+        - name: Record the consistency failure reason for the engine
+          ansible.builtin.set_fact:
+            samurai_consistency_failure:
+              stage: "{{ ansible_failed_task.name | default('unknown') }}"
+              reason: "{{ (ansible_failed_result.msg | default(ansible_failed_result.stderr | default('sem motivo reportado'), true)) | string | truncate(300, True, '') }}"
+              emergency_unfreeze: "{{ samurai_emergency_unfreeze | default({}) }}"
+        - name: Publish the consistency failure reason as a job artifact
+          ansible.builtin.set_stats:
+            data:
+              samurai_consistency_failure: "{{ samurai_consistency_failure }}"
+            aggregate: false
+        - name: Re-raise the consistency failure after publishing its reason
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.msg | default('Governed consistency failed; see samurai_consistency_failure') }}"
+      # Sempre: a remoção do diretório depende do estado da pausa (D91), não só do sucesso do job.
       always:
         - name: Remove the controller interpreter from the RHEL 8 candidate
           ansible.builtin.include_tasks: tasks/candidate_controller_python.yml
@@ -116,6 +145,33 @@
             fail_msg: "Remoção do interpretador de controle na candidata não comprovada; ver samurai_controller_remove.stderr."
             quiet: true
           when: samurai_controller_installed | default(false) | bool
+        - name: Keep or remove the source interpreter directory according to the pause state
+          ansible.builtin.include_tasks: tasks/source_temporary_python_cleanup.yml
+          when: samurai_source_interpreter_evidence is defined
+        - name: Publish the source interpreter evidence with its reuse and removal result
+          ansible.builtin.set_stats:
+            data:
+              samurai_consistency_observation: "{{ consistency_result.consistency_observation | combine({'source_interpreter': samurai_source_interpreter_evidence}) }}"
+            aggregate: false
+          when:
+            - samurai_source_interpreter_evidence is defined
+            - consistency_result is defined
+            - consistency_result.consistency_observation is defined
+        - name: Publish the source interpreter state next to the failure reason
+          ansible.builtin.set_stats:
+            data:
+              samurai_consistency_failure: "{{ samurai_consistency_failure | combine({'source_interpreter': samurai_source_interpreter_evidence}) }}"
+            aggregate: false
+          when:
+            - samurai_source_interpreter_evidence is defined
+            - samurai_consistency_failure is defined
+        - name: Require the source interpreter directory to be removed or kept for the release
+          ansible.builtin.assert:
+            that:
+              - samurai_source_interpreter_evidence.removed | bool or samurai_source_interpreter_evidence.kept_for_release | bool
+            fail_msg: "Diretório temporário do interpretador da origem não removido nem mantido para a liberação; ver samurai_source_remove."
+            quiet: true
+          when: samurai_source_interpreter_evidence is defined
     - name: Validate Windows source identity, partition and elevated token
       ansible.windows.win_powershell:
         path: "{{ playbook_dir }}/files/samurai_windows_source_preflight.ps1"
