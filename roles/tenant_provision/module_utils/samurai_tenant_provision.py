@@ -137,6 +137,12 @@ def exposure_host_of(document: object) -> str | None:
     return host if isinstance(host, str) else None
 
 
+def exposure_enabled_of(document: object) -> bool:
+    """Whether a tenant file has its exposure turned on (a tenant closed by a person keeps its host with ``enabled: false``)."""
+    exposure = document.get("exposure") if isinstance(document, dict) else None
+    return isinstance(exposure, dict) and exposure.get("enabled") is True
+
+
 def managed_identity(document: object) -> tuple | None:
     """The part of a tenant file this role owns. Anything else (image tags, a password rotation request) is a person's."""
     if not isinstance(document, dict) or not isinstance(document.get("admin"), dict):
@@ -301,8 +307,8 @@ def upsert_tenant_file(
                 raise ConflictError(f"{path} already exists for a different tenant identity: refusing to overwrite it")
             # Exposure is compared only when this request asks for it: a tenant a person exposed by hand stays a rerun, not a conflict.
             wanted = exposure_host_of(document)
-            if wanted is not None and exposure_host_of(current) != wanted:
-                raise ConflictError(f"{path} already exists with another exposure: refusing to overwrite it")
+            if wanted is not None and (exposure_host_of(current) != wanted or not exposure_enabled_of(current)):
+                raise ConflictError(f"{path} already exists with another exposure, or with it turned off: refusing to overwrite it")
             return {"changed": False, "commit_sha": _last_commit(http, api_url, token, repository, branch, path), "path": path}
         if check_mode:
             return {"changed": True, "commit_sha": None, "path": path}
