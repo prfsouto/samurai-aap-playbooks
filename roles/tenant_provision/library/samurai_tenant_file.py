@@ -15,6 +15,7 @@ options:
   admin_email: {type: str, required: true}
   admin_full_name: {type: str, required: true}
   initial_access: {type: str, default: password, choices: [password, invite]}
+  exposure_host: {type: str, default: ""}
   repository: {type: str, required: true}
   branch: {type: str, default: main}
   api_url: {type: str, default: "https://api.github.com"}
@@ -40,6 +41,7 @@ def main():
             admin_email=dict(type="str", required=True, no_log=True),
             admin_full_name=dict(type="str", required=True, no_log=True),
             initial_access=dict(type="str", default="password", choices=["password", "invite"]),
+            exposure_host=dict(type="str", default=""),
             repository=dict(type="str", required=True),
             branch=dict(type="str", default="main"),
             api_url=dict(type="str", default="https://api.github.com"),
@@ -56,6 +58,7 @@ def main():
             internal_id=p["tenant_internal_id"], slug=p["tenant_slug"], environment=p["tenant_environment"],
             name=p["tenant_name"], admin_email=p["admin_email"], admin_full_name=p["admin_full_name"],
             initial_access=p["initial_access"],
+            exposure_host=p["exposure_host"] or None,
         )
         path = tenant_file_path(p["tenant_environment"], p["tenant_internal_id"])
         try:

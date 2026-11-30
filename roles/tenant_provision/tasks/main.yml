@@ -39,6 +39,8 @@
     admin_full_name: "{{ tenant_admin_full_name }}"
     # Optional: the engine sends it only for `invite`; absent keeps the tenant file exactly as before.
     initial_access: "{{ tenant_initial_access | default('password') }}"
+    # Optional: the engine sends it only when the platform exposes new tenants (STG); absent keeps the tenant file exactly as before.
+    exposure_host: "{{ tenant_exposure_host | default('') }}"
     repository: "{{ lookup('ansible.builtin.env', 'SAMURAI_TENANT_REPOSITORY') | default('SamurAI-Shield/samurai-shield-tenants', true) }}"
     branch: "{{ lookup('ansible.builtin.env', 'SAMURAI_TENANT_BRANCH') | default('main', true) }}"
     api_url: "{{ lookup('ansible.builtin.env', 'SAMURAI_GITHUB_API_URL') | default('https://api.github.com', true) }}"

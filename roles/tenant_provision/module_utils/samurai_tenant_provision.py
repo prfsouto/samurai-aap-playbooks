@@ -53,16 +53,22 @@ def _text(name: str, value: object) -> str:
 
 
 INITIAL_ACCESS_MODES = frozenset({"password", "invite"})
+# The public host of an exposed tenant: the same shape the tenants repository and the Terraform of the edge accept.
+EXPOSURE_HOST = re.compile(r"[0-9a-f]{16,59}-stg\.samuraishield\.ai")
 
 
 def validate_tenant(
-    *, internal_id: str, slug: str, environment: str, name: str, admin_email: str, admin_full_name: str, initial_access: str = "password"
+    *, internal_id: str, slug: str, environment: str, name: str, admin_email: str, admin_full_name: str, initial_access: str = "password",
+    exposure_host: str | None = None,
 ) -> dict:
     """The tenant file document, in the closed schema of the tenants repository, or a refusal.
 
     ``initial_access`` is how the administrator first gets in (ADR 0036). ``password`` is the default and yields the SAME document
     as before this option existed, byte for byte; ``invite`` creates the administrator without a password and turns on the invite
-    page of that tenant, which is what the schema requires for it."""
+    page of that tenant, which is what the schema requires for it.
+
+    ``exposure_host`` (STG only) puts the tenant behind the edge: the document gets ``exposure`` and the MFA the chart requires for it.
+    Without it the document is the SAME as before this option existed, byte for byte."""
     if initial_access not in INITIAL_ACCESS_MODES:
         raise ProvisionError("tenant_initial_access must be one of " + ", ".join(sorted(INITIAL_ACCESS_MODES)))
     if not isinstance(internal_id, str) or not INTERNAL_ID.fullmatch(internal_id):
@@ -78,10 +84,24 @@ def validate_tenant(
     if any(ord(ch) < 32 for ch in admin_email):
         raise ProvisionError("tenant_admin_email has a control character")
     admin = {"orgName": name, "email": admin_email, "fullName": full_name}
-    if initial_access == "password":
-        return {"tenantName": name, "admin": admin}
-    admin["initialAccess"] = initial_access
-    return {"tenantName": name, "admin": admin, "dashboard": {"accountInvites": {"enabled": "true"}}}
+    dashboard: dict = {}
+    document: dict = {"tenantName": name, "admin": admin}
+    if exposure_host:
+        if environment != "stg":
+            raise ProvisionError("tenant_exposure_host is only for the stg environment")
+        if not isinstance(exposure_host, str) or not EXPOSURE_HOST.fullmatch(exposure_host):
+            raise ProvisionError("tenant_exposure_host must be <16-59 lowercase hexadecimal characters>-stg.samuraishield.ai")
+        dashboard["mfaRequired"] = "true"
+        if initial_access == "password":
+            admin["requirePasswordChange"] = True  # the chart refuses exposure without a password change or an invite
+    if initial_access == "invite":
+        admin["initialAccess"] = initial_access
+        dashboard["accountInvites"] = {"enabled": "true"}
+    if dashboard:
+        document["dashboard"] = dashboard
+    if exposure_host:
+        document["exposure"] = {"enabled": True, "host": exposure_host}
+    return document
 
 
 def tenant_file_path(environment: str, internal_id: str) -> str:
@@ -101,11 +121,20 @@ def render_tenant_yaml(document: dict) -> str:
         for key, value in mapping.items():
             if isinstance(value, dict):
                 lines.append(f"{indent}{key}:\n{block(value, indent + '  ')}")
+            elif isinstance(value, bool):
+                lines.append(f"{indent}{key}: {'true' if value else 'false'}\n")  # the schema wants a real boolean here
             else:
                 lines.append(f"{indent}{key}: {json.dumps(str(value), ensure_ascii=False)}\n")
         return "".join(lines)
 
     return block(document, "")
+
+
+def exposure_host_of(document: object) -> str | None:
+    """The public host a tenant file exposes, or None."""
+    exposure = document.get("exposure") if isinstance(document, dict) else None
+    host = exposure.get("host") if isinstance(exposure, dict) else None
+    return host if isinstance(host, str) else None
 
 
 def managed_identity(document: object) -> tuple | None:
@@ -270,6 +299,10 @@ def upsert_tenant_file(
                 raise ConflictError(f"{path} exists and is not valid YAML: refusing to overwrite it") from None
             if managed_identity(current) != managed_identity(document):
                 raise ConflictError(f"{path} already exists for a different tenant identity: refusing to overwrite it")
+            # Exposure is compared only when this request asks for it: a tenant a person exposed by hand stays a rerun, not a conflict.
+            wanted = exposure_host_of(document)
+            if wanted is not None and exposure_host_of(current) != wanted:
+                raise ConflictError(f"{path} already exists with another exposure: refusing to overwrite it")
             return {"changed": False, "commit_sha": _last_commit(http, api_url, token, repository, branch, path), "path": path}
         if check_mode:
             return {"changed": True, "commit_sha": None, "path": path}
