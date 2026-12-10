@@ -1094,9 +1094,21 @@
           'unavailable'. stderr:
           {{ image_build_cve_scan_run.stderr | default('') | trim }}
 
-    - name: "[image_build] Load the scan result"
+    # O grype pode passar de 160 MiB. O resumo sai de um processo próprio e o
+    # worker do Ansible só guarda distro e contagens, nunca o documento inteiro.
+    - name: "[image_build] Summarize the CVE scan result"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ role_path }}/files/summarize_cve_scan.py"
+          - --input
+          - "{{ image_build_run_dir }}/scan.grype.json"
+      register: image_build_cve_scan_summary_run
+      changed_when: false
+
+    - name: "[image_build] Load the CVE scan summary"
       ansible.builtin.set_fact:
-        image_build_cve_scan_json: "{{ lookup('file', image_build_run_dir + '/scan.grype.json') | from_json }}"
+        image_build_cve_scan_summary: "{{ image_build_cve_scan_summary_run.stdout | from_json }}"
 
     # grype lê a distro do componente operating-system do SBOM. Pacote rpm/deb
     # sem distro não casa advisory nenhum: o zero é ausência de medição, não
@@ -1114,8 +1126,8 @@
       ansible.builtin.assert:
         that:
           - image_build_sbom_os_packages | length == 0 or (image_build_sbom_json.components | selectattr('type', 'equalto', 'operating-system') | list | length > 0)
-          - image_build_sbom_os_packages | length == 0 or ((image_build_cve_scan_json.distro | default({})).name | default('', true) | length > 0)
-          - image_build_sbom_os_packages | length == 0 or ((image_build_cve_scan_json.distro | default({})).version | default('', true) | length > 0)
+          - image_build_sbom_os_packages | length == 0 or ((image_build_cve_scan_summary.distro | default({})).name | default('', true) | length > 0)
+          - image_build_sbom_os_packages | length == 0 or ((image_build_cve_scan_summary.distro | default({})).version | default('', true) | length > 0)
         fail_msg: >-
           scan_distro_unknown: o SBOM tem {{ image_build_sbom_os_packages | length }} pacote(s) rpm/deb
           mas o escaneamento não identificou a distribuição (componente operating-system ausente no SBOM
@@ -1127,11 +1139,11 @@
         cve_scan:
           status: generated
           tool: "{{ image_build_cve_scan_binary }}"
-          total_count: "{{ image_build_cve_scan_json.matches | default([]) | length }}"
-          critical_count: "{{ image_build_cve_scan_json.matches | default([]) | selectattr('vulnerability.severity', 'equalto', 'Critical') | list | length }}"
-          high_count: "{{ image_build_cve_scan_json.matches | default([]) | selectattr('vulnerability.severity', 'equalto', 'High') | list | length }}"
-          medium_count: "{{ image_build_cve_scan_json.matches | default([]) | selectattr('vulnerability.severity', 'equalto', 'Medium') | list | length }}"
-          low_count: "{{ image_build_cve_scan_json.matches | default([]) | selectattr('vulnerability.severity', 'equalto', 'Low') | list | length }}"
+          total_count: "{{ image_build_cve_scan_summary.total_count }}"
+          critical_count: "{{ image_build_cve_scan_summary.critical_count }}"
+          high_count: "{{ image_build_cve_scan_summary.high_count }}"
+          medium_count: "{{ image_build_cve_scan_summary.medium_count }}"
+          low_count: "{{ image_build_cve_scan_summary.low_count }}"
           path: "{{ image_build_run_dir }}/scan.grype.json"
   tags: [image_build, scan]
 
