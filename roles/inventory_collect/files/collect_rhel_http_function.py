@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -209,6 +210,73 @@ def configuration(subject):
     return value
 
 
+def _static_root_files(directory):
+    candidates = {}
+    for basename in ("index.html", "index.htm"):
+        path = os.path.join(directory, basename)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                start = os.fstat(f.fileno())
+                if not stat.S_ISREG(start.st_mode) or start.st_size > BODY_LIMIT:
+                    continue
+                data = f.read(BODY_LIMIT + 1)
+                end = os.fstat(f.fileno())
+            if (len(data) != start.st_size or start.st_mtime_ns != end.st_mtime_ns
+                    or not os.path.samestat(end, os.stat(path))):
+                continue
+        except OSError:
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        candidates.setdefault(digest, []).append(path)
+    return candidates
+
+
+def root_content_sources(config, readings):
+    """Bind a stable GET to the one matching index file in the measured default DocumentRoot."""
+    effective = config.get("effective") if isinstance(config, dict) else None
+    if not isinstance(effective, dict) or effective.get("rc") != 0:
+        return []
+    text = effective.get("stdout", "")
+    if not isinstance(text, str) or not re.search(r"(?m)^VirtualHost configuration:\s*\nServerRoot:", text):
+        return []
+    roots = re.findall(r'^Main DocumentRoot: "([^"\n]+)"$', text, re.M)
+    if len(roots) != 1 or not os.path.isabs(roots[0]) or not roots[0].isprintable():
+        return []
+    if os.path.realpath(roots[0]) != roots[0]:
+        return []
+    files = _static_root_files(roots[0])
+    result = []
+    for row in readings:
+        if (row.get("uri") != URI or row.get("method") != "GET" or row.get("measured") is not True
+                or row.get("status") != 200 or row.get("repeat_status") != 200 or row.get("truncated") is not False
+                or row.get("dynamic") is not False or row.get("body_sha256") != row.get("repeat_sha256")):
+            continue
+        digest = row.get("body_sha256")
+        matches = files.get(digest, [])
+        if len(matches) != 1:
+            continue
+        path = matches[0]
+        owner = run(["rpm", "-qf", "--qf", "%{NAME}", "--", path])
+        mounted = run(["findmnt", "-n", "-o", "TARGET", "--target", path])
+        if not owner or not mounted or mounted["rc"] != 0 or not os.path.isabs(mounted["stdout"].strip()):
+            continue
+        name = owner["stdout"].strip()
+        if owner["rc"] == 1 and name == "file {} is not owned by any package".format(path):
+            state = "unowned"
+        elif owner["rc"] == 0 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
+            recorded = (package_digests(name) or {}).get(path)
+            if not recorded or not re.fullmatch(r"[0-9a-f]{64}", recorded):
+                continue
+            state = "package" if recorded == digest else "modified_package_file"
+        else:
+            continue
+        result.append({"uri": URI, "method": "GET", "host": row.get("host"), "body_sha256": digest,
+                       "authority": "measured_static_file", "path": path, "mount_point": mounted["stdout"].strip(),
+                       "owner_state": state})
+    return result
+
+
 def collect(uri=URI, client_host=None):
     value = {"schema_version": SCHEMA, "scope": SCOPE, "configuration_writes": 0, "service_mutations": 0,
              "complete_application_function": False}
@@ -224,6 +292,10 @@ def collect(uri=URI, client_host=None):
         value["http_paths"] = [http(extra) for extra in EXTRA_URIS]
         value["http_v4"] = contract_readings(value["client_host"])
         value["configuration"] = {subject: configuration(subject) for subject in active}
+        if active == ["httpd.service"]:
+            files = root_content_sources(value["configuration"]["httpd.service"], value["http_v4"])
+            if files:
+                value["route_files"] = {"httpd.service": files}
     else:
         value["http"] = {"uri": uri, "measured": False, "reason": "unit_not_active"}
     return value
