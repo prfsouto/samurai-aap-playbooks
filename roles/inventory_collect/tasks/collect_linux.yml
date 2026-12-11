@@ -25,6 +25,21 @@
     or inventory_collect_service_facts.ansible_facts.services is not mapping
   tags: [inventory_collect, collect]
 
+- name: "[inventory_collect] Measure package owners of active enabled systemd unit files"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - "-c"
+      - "{{ lookup('file', role_path + '/files/collect_service_unit_owners.py') }}"
+      - "{{ 'dpkg' if ansible_facts.pkg_mgr == 'apt' else 'rpm' }}"
+    stdin: "{{ inventory_collect_service_facts.ansible_facts.services | to_json }}"
+  register: inventory_collect_service_unit_owners
+  changed_when: false
+  when:
+    - ansible_facts.pkg_mgr | default('') in ['apt', 'dnf', 'dnf5', 'yum', 'zypper']
+    - inventory_collect_service_facts.ansible_facts.services is defined
+  tags: [inventory_collect, collect]
+
 - name: "[inventory_collect] Enumerate installed packages (read-only)"
   ansible.builtin.package_facts:
     manager: auto

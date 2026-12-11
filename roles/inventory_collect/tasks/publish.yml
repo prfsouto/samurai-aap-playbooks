@@ -36,6 +36,8 @@
               'samurai_package_status': inventory_collect_package_status | default('ready'),
               'samurai_package_reason': inventory_collect_package_reason | default('')
             })
+          | combine({'samurai_service_unit_owners': inventory_collect_service_unit_owners.stdout | from_json}
+                    if inventory_collect_service_unit_owners.stdout is defined else {})
           | combine({'samurai_functional': inventory_collect_functional})
           | combine(
               {'samurai_manual_packages': inventory_collect_manual_packages}
