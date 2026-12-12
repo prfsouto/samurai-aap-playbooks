@@ -1,0 +1,95 @@
+---
+- name: Require the approved record and the reserved candidate
+  ansible.builtin.assert:
+    that:
+      - ansible_connection == 'ssh'
+      - inventory_hostname == replacement.hostname
+      - ansible_host == data_continuity_candidate_address
+      - replacement.instance_id != samurai_source_instance_id
+      - campaign_private_document.status == 200
+      - campaign_private_document.json.schema == 'samurai.file_tree/v1'
+      - campaign_private_document.json.organization_id | string == organization_id | string
+      - campaign_private_document.json.execution_id == samurai_execution_id
+      - campaign_private_document.json.path == samurai_file_tree.path
+      - campaign_private_document.json.sha256 == samurai_file_tree.sha256
+      - samurai_file_tree.path in ['index.html', 'index.htm']
+      - lookup('ansible.builtin.env', 'REPLICATION_ENGINE_SHA256') is match('^[0-9a-f]{64}$')
+    quiet: true
+  no_log: true
+
+- name: Confirm the site directory is on the candidate system volume
+  ansible.builtin.command:
+    argv: [findmnt, -n, -o, TARGET, --target, /var/www/html]
+  register: campaign_site_mount
+  changed_when: false
+  failed_when: campaign_site_mount.rc != 0 or campaign_site_mount.stdout | trim != '/'
+
+- name: Apply and reread the measured file in the candidate
+  become: true
+  block:
+    - name: Reserve a private location for the replication executable
+      ansible.builtin.tempfile:
+        state: directory
+        path: /var/lib
+        prefix: samurai-file-tree-
+      register: campaign_tree_dir
+
+    - name: Stage the Linux binary packaged with the execution environment
+      ansible.builtin.copy:
+        src: /opt/samurai/bin/samurai-replicate
+        dest: "{{ campaign_tree_dir.path }}/samurai-replicate"
+        mode: '0700'
+        owner: root
+        group: root
+
+    - name: Verify the binary identity before execution
+      ansible.builtin.stat:
+        path: "{{ campaign_tree_dir.path }}/samurai-replicate"
+        checksum_algorithm: sha256
+      register: campaign_tree_binary
+      failed_when: campaign_tree_binary.stat.checksum != lookup('ansible.builtin.env', 'REPLICATION_ENGINE_SHA256')
+
+    - name: Publish once and then verify bytes and metadata independently
+      ansible.builtin.command:
+        argv: >-
+          {{ [campaign_tree_dir.path ~ '/samurai-replicate', 'file-tree', '--root', '/var/www/html',
+              '--organization-id', organization_id | string, '--execution-id', samurai_execution_id,
+              '--path', samurai_file_tree.path, '--sha256', samurai_file_tree.sha256] + file_tree_flags }}
+        stdin: "{{ campaign_private_document.json | to_json }}"
+        stdin_add_newline: false
+      loop: [[], ['--verify-only']]
+      loop_control:
+        loop_var: file_tree_flags
+      register: campaign_tree_checks
+      no_log: true
+
+    - name: Retain the verification receipt without the content
+      ansible.builtin.set_fact:
+        campaign_file_tree_receipt: >-
+          {{ (campaign_tree_checks.results[1].stdout | from_json)
+             | combine({'candidate_instance_id': replacement.instance_id,
+                        'decision_sha256': samurai_file_tree.decision_sha256}) }}
+      no_log: true
+
+    - name: Require verification of this file on this attempt
+      ansible.builtin.assert:
+        that:
+          - campaign_file_tree_receipt.schema == 'samurai.file_tree_receipt/v1'
+          - campaign_file_tree_receipt.state == 'verified'
+          - campaign_file_tree_receipt.sha256 == samurai_file_tree.sha256
+          - campaign_file_tree_receipt.path == samurai_file_tree.path
+          - campaign_file_tree_receipt.execution_id == samurai_execution_id
+          - campaign_file_tree_receipt.organization_id | string == organization_id | string
+        quiet: true
+  always:
+    - name: Discard the private record and command inputs
+      ansible.builtin.set_fact:
+        campaign_private_document: {}
+        campaign_tree_checks: {}
+      no_log: true
+
+    - name: Remove the temporary replication executable
+      ansible.builtin.file:
+        path: "{{ campaign_tree_dir.path }}"
+        state: absent
+      when: campaign_tree_dir.path is defined

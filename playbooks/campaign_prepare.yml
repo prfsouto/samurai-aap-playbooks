@@ -168,6 +168,13 @@
         - name: "Publish seed and candidate validation observations"
           ansible.builtin.include_tasks: tasks/campaign_publish_member.yml
 
+        - name: "Read the approved static file before opening final delta"
+          ansible.builtin.include_tasks:
+            file: tasks/campaign_file_tree_read.yml
+            apply:
+              delegate_to: localhost
+          when: samurai_file_tree is defined
+
         - name: "Open and perform final delta"
           when: data_sync_destination_intents | default([]) | length > 0
           block:
@@ -205,6 +212,10 @@
                 name: data_sync
                 tasks_from: destination_reread
               when: not (samurai_candidate_windows | bool)
+
+        - name: "Publish the static document after data volumes are mounted"
+          ansible.builtin.include_tasks: tasks/campaign_file_tree_apply.yml
+          when: samurai_file_tree is defined
 
         - name: "Record preparation completion without authorizing cutover"
           ansible.builtin.set_fact:
