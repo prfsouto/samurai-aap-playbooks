@@ -6,6 +6,8 @@
     data:
       "samurai_campaign_execution_{{ samurai_campaign_server_execution_id }}": >-
         {{ campaign_member_observation | combine(
+             {'file_tree_receipt': campaign_file_tree_receipt}
+             if campaign_file_tree_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'data_sync_residues': campaign_data_sync_residues,
               'data_sync_used_cloud_source': campaign_data_sync_used_cloud_source}
              if campaign_data_sync_residues is defined else {}) | combine(
