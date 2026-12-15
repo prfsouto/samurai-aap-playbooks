@@ -65,7 +65,7 @@ def validate_tenant(
 
     ``initial_access`` is how the administrator first gets in (ADR 0036). ``password`` is the default and yields the SAME document
     as before this option existed, byte for byte; ``invite`` creates the administrator without a password and turns on the invite
-    page of that tenant, which is what the schema requires for it.
+    page of that tenant, which is what the schema requires for it, and the "+ Invite User" of its administrators.
 
     ``exposure_host`` (STG only) puts the tenant behind the edge: the document gets ``exposure`` and the MFA the chart requires for it.
     Without it the document is the SAME as before this option existed, byte for byte."""
@@ -97,6 +97,7 @@ def validate_tenant(
     if initial_access == "invite":
         admin["initialAccess"] = initial_access
         dashboard["accountInvites"] = {"enabled": "true"}
+        dashboard["userInvites"] = {"enabled": "true"}  # the administrator invites the team from day one (ADR 0036)
     if dashboard:
         document["dashboard"] = dashboard
     if exposure_host:
