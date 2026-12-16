@@ -1,0 +1,54 @@
+---
+# ============================================================================
+# Sample extra-vars for azure_vm_disk_snapshot.yml
+# ----------------------------------------------------------------------------
+# Pass these through an AAP Job Template (extra variables or survey) or
+# --extra-vars.
+#
+# What SamurAI Shield sends: only HOSTNAMES, with ONE host resolved by the
+# server from the asset of the procedure step (Asset Procedures
+# Orchestration, launch-direct). Every other value below is either the
+# playbook default or a fixed value in the Job Template extra variables.
+# ============================================================================
+
+# --- required ----------------------------------------------------------------
+# Exactly one host (IP or hostname). More than one host fails the job before
+# anything runs: this playbook snapshots one VM per job.
+HOSTNAMES: "vm1-samurai"
+
+# --- optional (shown with their defaults) ------------------------------------
+# SNAPSHOT_DISKS: "all"               # all | os
+#                                     # all = OS disk + every data disk, one
+#                                     #       snapshot per disk. They are not
+#                                     #       taken at the same instant.
+#                                     # os  = OS disk only.
+# SNAPSHOT_INCREMENTAL: true          # true = incremental snapshot (billed by
+#                                     # the delta). false = full snapshot.
+# SNAPSHOT_SKU: ""                    # Standard_LRS | Standard_ZRS | Premium_LRS.
+#                                     # Empty: Azure default for incremental,
+#                                     # Standard_LRS for a full snapshot.
+# SNAPSHOT_RESOURCE_GROUP: ""         # Empty = the resource group of the VM.
+#                                     # The identity needs its role there.
+# SNAPSHOT_LABEL: ""                  # Last part of the snapshot name. Empty =
+#                                     # UTC date (YYYYMMDD): one snapshot per
+#                                     # disk per day, and a second run on the
+#                                     # same day reuses it. Set a label (1 to
+#                                     # 24 characters of [A-Za-z0-9._-]) to
+#                                     # force a new set on the same day.
+# SNAPSHOT_TIMEOUT_SECONDS: 900       # Wait for provisioningState=Succeeded,
+#                                     # per disk (30 to 14400).
+# SNAPSHOT_SYNC: true                 # Run `sync` on the host right before the
+#                                     # snapshot. Nothing is stopped or frozen:
+#                                     # the snapshot stays crash-consistent.
+# AZURE_MI_CLIENT_ID: ""              # Empty = system-assigned identity.
+#                                     # Client id (GUID) of a user-assigned
+#                                     # identity otherwise. Not a secret.
+# INSTALL_AZURE_CLI: true             # Install the azure-cli RPM from
+#                                     # packages.microsoft.com when `az` is
+#                                     # missing (RHEL-like 8/9 only). false =
+#                                     # fail with a clear message instead.
+# AZURE_CLI_MIN_FREE_MB: 800          # Free space required on the filesystem
+#                                     # of /usr/lib64 before the installation
+#                                     # (plus 200 MB on /var/cache).
+# AZURE_CLI_REPO_BASEURL: ""          # Empty = https://packages.microsoft.com/rhel/<major>/prod/
+# AZURE_CLI_GPG_KEY_URL: "https://packages.microsoft.com/keys/microsoft.asc"
