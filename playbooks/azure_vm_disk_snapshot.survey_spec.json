@@ -1,0 +1,93 @@
+{
+  "name": "SamurAI Shield :: Azure VM disk snapshot (from inside the VM)",
+  "description": "Input contract for playbooks/azure_vm_disk_snapshot.yml (repo: prfsouto/samurai-aap-playbooks). SamurAI Shield sends only HOSTNAMES, with one host resolved from the asset of the procedure step. IMPORTANT: enable 'Prompt on launch -> Extra variables' (ask_variables_on_launch) on the Job Template so the HOSTNAMES sent by the product overrides the survey's blank default instead of being discarded.",
+  "spec": [
+    {
+      "question_name": "Target host",
+      "question_description": "Exactly one host (IP or hostname). Filled automatically by SamurAI Shield from the asset of the procedure step.",
+      "variable": "HOSTNAMES",
+      "type": "text",
+      "required": true,
+      "default": "",
+      "new_question": true
+    },
+    {
+      "question_name": "Disks",
+      "question_description": "all = OS disk and every data disk, one snapshot per disk. os = OS disk only.",
+      "variable": "SNAPSHOT_DISKS",
+      "type": "multiplechoice",
+      "choices": "all\nos",
+      "required": false,
+      "default": "all",
+      "new_question": true
+    },
+    {
+      "question_name": "Incremental snapshot",
+      "question_description": "true = incremental snapshot, billed by the delta. false = full snapshot.",
+      "variable": "SNAPSHOT_INCREMENTAL",
+      "type": "multiplechoice",
+      "choices": "true\nfalse",
+      "required": false,
+      "default": "true",
+      "new_question": true
+    },
+    {
+      "question_name": "Snapshot label",
+      "question_description": "Last part of the snapshot name. Blank = UTC date (YYYYMMDD): a second run on the same day reuses the snapshots of the first. Type a label to force a new set.",
+      "variable": "SNAPSHOT_LABEL",
+      "type": "text",
+      "required": false,
+      "default": "",
+      "new_question": true
+    },
+    {
+      "question_name": "Snapshot resource group",
+      "question_description": "Blank = the resource group of the VM. The managed identity needs its role in this resource group.",
+      "variable": "SNAPSHOT_RESOURCE_GROUP",
+      "type": "text",
+      "required": false,
+      "default": "",
+      "new_question": true
+    },
+    {
+      "question_name": "Timeout (seconds)",
+      "question_description": "Maximum wait, per disk, for the snapshot to reach provisioningState=Succeeded.",
+      "variable": "SNAPSHOT_TIMEOUT_SECONDS",
+      "type": "integer",
+      "min": 30,
+      "max": 14400,
+      "required": false,
+      "default": 900,
+      "new_question": true
+    },
+    {
+      "question_name": "Run sync before the snapshot",
+      "question_description": "true runs sync on the host right before the snapshot. Nothing is stopped or frozen.",
+      "variable": "SNAPSHOT_SYNC",
+      "type": "multiplechoice",
+      "choices": "true\nfalse",
+      "required": false,
+      "default": "true",
+      "new_question": true
+    },
+    {
+      "question_name": "Install the Azure CLI when missing",
+      "question_description": "true installs the azure-cli RPM from packages.microsoft.com when az is not on the host (RHEL-like 8/9 only, after a free-space check). false fails with a clear message instead.",
+      "variable": "INSTALL_AZURE_CLI",
+      "type": "multiplechoice",
+      "choices": "true\nfalse",
+      "required": false,
+      "default": "true",
+      "new_question": true
+    },
+    {
+      "question_name": "User-assigned identity client id",
+      "question_description": "Blank = system-assigned identity. Client id (GUID) of the user-assigned identity otherwise.",
+      "variable": "AZURE_MI_CLIENT_ID",
+      "type": "text",
+      "required": false,
+      "default": "",
+      "new_question": true
+    }
+  ]
+}

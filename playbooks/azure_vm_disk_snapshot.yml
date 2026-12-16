@@ -1,0 +1,797 @@
+---
+# ============================================================================
+# SamurAI Shield :: Azure VM disk snapshot (from inside the VM)
+# ----------------------------------------------------------------------------
+# Takes a snapshot of the managed disks of ONE Azure VM, from inside the VM
+# itself, with the Azure CLI and the VM managed identity. It is meant to run
+# as a "Before the remediation" step of the Asset Procedures Orchestration
+# (ADR-0037): the product launches it through AAP before the patch.
+#
+# What it does NOT do: it never stops a service, never reboots and never
+# changes a disk. It reads the instance metadata (IMDS), flushes the
+# filesystem buffers (`sync`, optional) and creates the snapshots. The only
+# change it can make to the host is installing the Azure CLI when it is
+# missing (INSTALL_AZURE_CLI, RHEL-like 8/9 only).
+#
+# Stages:
+#   1. Validate HOSTNAMES (exactly one host) and the options, and build the
+#      dynamic in-memory inventory (localhost play).
+#   2. On the VM: read IMDS, make sure `az` exists, log in with the managed
+#      identity, create one snapshot per selected disk, wait for
+#      provisioningState=Succeeded. A snapshot that already exists with the
+#      same name, from the same disk, is reported and not created again.
+#   3. Emit the samurai_shield_result JSON block on stdout.
+#   4. Fail the host when anything in stage 2 failed: the job status in AAP
+#      is the outcome the product reads. There is no partial success.
+#
+# Authentication is the managed identity only (`az login --identity`). No
+# service principal, no password, no token is read, stored or printed. The
+# Azure CLI session lives in a temporary AZURE_CONFIG_DIR that is removed at
+# the end, so the host's own `az` profile is neither used nor changed.
+#
+# Extra-vars contract: playbooks/azure_vm_disk_snapshot.sample_extra_vars.yml
+# and docs/remediation.md#azure_vm_disk_snapshotyml. The product sends only
+# HOSTNAMES; every other value has a safe default here.
+# ============================================================================
+
+- name: "SamurAI :: azure-vm-snapshot :: validate input and build dynamic inventory"
+  hosts: localhost
+  gather_facts: false
+  vars:
+    # Distinct internal names: a play var that references its own name
+    # resolves to itself when the extra-var is absent ("recursive loop
+    # detected"). Survey blanks arrive as '' (defined), so the fallback is
+    # `(X | default('') | trim) or Y`, never `default(Y)`.
+    snap_hostnames_raw: "{{ HOSTNAMES | default('') | string | trim }}"
+    snap_disks_raw: "{{ (SNAPSHOT_DISKS | default('') | string | trim | lower) or 'all' }}"
+    snap_incremental_raw: "{{ (SNAPSHOT_INCREMENTAL | default('') | string | trim | lower) or 'true' }}"
+    snap_sku_raw: "{{ SNAPSHOT_SKU | default('') | string | trim }}"
+    snap_rg_raw: "{{ SNAPSHOT_RESOURCE_GROUP | default('') | string | trim }}"
+    snap_label_raw: "{{ SNAPSHOT_LABEL | default('') | string | trim }}"
+    snap_timeout_raw: "{{ (SNAPSHOT_TIMEOUT_SECONDS | default('') | string | trim) or '900' }}"
+    snap_sync_raw: "{{ (SNAPSHOT_SYNC | default('') | string | trim | lower) or 'true' }}"
+    snap_client_id_raw: "{{ AZURE_MI_CLIENT_ID | default('') | string | trim }}"
+    snap_install_cli_raw: "{{ (INSTALL_AZURE_CLI | default('') | string | trim | lower) or 'true' }}"
+    snap_min_free_raw: "{{ (AZURE_CLI_MIN_FREE_MB | default('') | string | trim) or '800' }}"
+    snap_repo_baseurl_raw: "{{ AZURE_CLI_REPO_BASEURL | default('') | string | trim }}"
+    snap_gpg_key_raw: >-
+      {{ (AZURE_CLI_GPG_KEY_URL | default('') | string | trim)
+         or 'https://packages.microsoft.com/keys/microsoft.asc' }}
+    # AAP injects tower_job_id / awx_job_id on every job.
+    snap_job_id_raw: "{{ tower_job_id | default(awx_job_id | default('')) | string | trim }}"
+    snap_bool_words: ['true', 'false', 'yes', 'no', 'on', 'off', '1', '0']
+    snap_hosts_list: "{{ snap_hostnames_raw.replace(',', ' ').split() }}"
+  tasks:
+    - name: "Validate HOSTNAMES is provided"
+      ansible.builtin.fail:
+        msg: "HOSTNAMES extra-var is required (one host: IP or hostname)."
+      when: snap_hostnames_raw == ''
+
+    - name: "Validate HOSTNAMES names exactly one host"
+      ansible.builtin.fail:
+        msg: >-
+          HOSTNAMES must name exactly one host: this playbook snapshots one VM
+          per job. Received {{ snap_hosts_list | length }} hosts.
+      when: (snap_hosts_list | length) != 1
+
+    - name: "Validate HOSTNAMES is a plain IP or hostname"
+      ansible.builtin.fail:
+        msg: "HOSTNAMES '{{ snap_hosts_list[0] }}' is not a plain IP or hostname."
+      when: snap_hosts_list[0] is not match('^[A-Za-z0-9][A-Za-z0-9._:-]*$')
+
+    - name: "Validate the snapshot options"
+      ansible.builtin.assert:
+        that:
+          - snap_disks_raw in ['all', 'os']
+          - snap_incremental_raw in snap_bool_words
+          - snap_sync_raw in snap_bool_words
+          - snap_install_cli_raw in snap_bool_words
+          - snap_sku_raw in ['', 'Standard_LRS', 'Standard_ZRS', 'Premium_LRS']
+          - snap_rg_raw == '' or snap_rg_raw is match('^[A-Za-z0-9._()-]{1,90}$')
+          - snap_label_raw == '' or snap_label_raw is match('^[A-Za-z0-9]([A-Za-z0-9._-]{0,22}[A-Za-z0-9_])?$')
+          - snap_timeout_raw is match('^[0-9]{1,5}$')
+          - (snap_timeout_raw | int) >= 30
+          - (snap_timeout_raw | int) <= 14400
+          - snap_min_free_raw is match('^[0-9]{1,6}$')
+          - >-
+            snap_client_id_raw == '' or snap_client_id_raw is
+            match('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+          - snap_repo_baseurl_raw == '' or snap_repo_baseurl_raw is match('^https://[A-Za-z0-9./_-]+$')
+          - snap_gpg_key_raw is match('^https://[A-Za-z0-9./_-]+$')
+        fail_msg: >-
+          Invalid option. Allowed: SNAPSHOT_DISKS all|os; SNAPSHOT_INCREMENTAL,
+          SNAPSHOT_SYNC and INSTALL_AZURE_CLI true|false; SNAPSHOT_SKU
+          Standard_LRS|Standard_ZRS|Premium_LRS; SNAPSHOT_RESOURCE_GROUP a
+          resource group name; SNAPSHOT_LABEL 1 to 24 characters of
+          [A-Za-z0-9._-]; SNAPSHOT_TIMEOUT_SECONDS 30 to 14400;
+          AZURE_CLI_MIN_FREE_MB a number; AZURE_MI_CLIENT_ID a GUID;
+          AZURE_CLI_REPO_BASEURL and AZURE_CLI_GPG_KEY_URL https URLs.
+        quiet: true
+
+    - name: "Publish the resolved options as a localhost fact"
+      ansible.builtin.set_fact:
+        samurai_snapshot_cfg:
+          host: "{{ snap_hosts_list[0] }}"
+          disks: "{{ snap_disks_raw }}"
+          incremental: "{{ snap_incremental_raw | bool }}"
+          sku: "{{ snap_sku_raw }}"
+          resource_group: "{{ snap_rg_raw }}"
+          # Deterministic name: one snapshot per disk per UTC day unless
+          # SNAPSHOT_LABEL says otherwise. Controller clock, read once.
+          label: "{{ snap_label_raw or ('%Y%m%d' | strftime(utc=true)) }}"
+          timeout_seconds: "{{ snap_timeout_raw | int }}"
+          sync: "{{ snap_sync_raw | bool }}"
+          client_id: "{{ snap_client_id_raw }}"
+          install_cli: "{{ snap_install_cli_raw | bool }}"
+          min_free_mb: "{{ snap_min_free_raw | int }}"
+          repo_baseurl: "{{ snap_repo_baseurl_raw }}"
+          gpg_key_url: "{{ snap_gpg_key_raw }}"
+          aap_job_id: "{{ snap_job_id_raw }}"
+
+    - name: "Add the host to the dynamic group samurai_azure_snapshot_targets"
+      ansible.builtin.add_host:
+        name: "{{ samurai_snapshot_cfg.host }}"
+        groups: samurai_azure_snapshot_targets
+      changed_when: false
+
+    - name: "Show the resolved run parameters"
+      ansible.builtin.debug:
+        msg: >-
+          Target: {{ samurai_snapshot_cfg.host }} |
+          SNAPSHOT_DISKS={{ samurai_snapshot_cfg.disks }} |
+          SNAPSHOT_INCREMENTAL={{ samurai_snapshot_cfg.incremental }} |
+          SNAPSHOT_LABEL={{ samurai_snapshot_cfg.label }} |
+          SNAPSHOT_TIMEOUT_SECONDS={{ samurai_snapshot_cfg.timeout_seconds }} |
+          SNAPSHOT_SYNC={{ samurai_snapshot_cfg.sync }} |
+          INSTALL_AZURE_CLI={{ samurai_snapshot_cfg.install_cli }}
+
+
+- name: "SamurAI :: azure-vm-snapshot :: snapshot the managed disks from inside the VM"
+  hosts: samurai_azure_snapshot_targets
+  # Facts are gathered inside the block so that an unreachable host still
+  # goes through rescue/always and gets a structured result.
+  gather_facts: false
+  # Only the Azure CLI installation needs root. The az calls run as the
+  # connection user, in a private AZURE_CONFIG_DIR.
+  become: false
+
+  vars:
+    snap_cfg: "{{ hostvars['localhost']['samurai_snapshot_cfg'] }}"
+    snap_warnings: []
+    snap_poll_seconds: 10
+    snap_wait_retries: "{{ [((snap_cfg.timeout_seconds | int) / (snap_poll_seconds | int)) | round(0, 'ceil') | int, 1] | max }}"
+    snap_az_env:
+      AZURE_CONFIG_DIR: "{{ snap_az_config_dir.path | default('') }}"
+      AZURE_CORE_ONLY_SHOW_ERRORS: "true"
+      AZURE_CORE_NO_COLOR: "true"
+      AZURE_CORE_COLLECT_TELEMETRY: "false"
+    # The fields of `az snapshot show` this playbook reads.
+    snap_show_query: >-
+      {id: id, name: name, provisioningState: provisioningState,
+       completionPercent: completionPercent, timeCreated: timeCreated,
+       incremental: incremental, diskSizeGb: diskSizeGb,
+       sourceResourceId: creationData.sourceResourceId}
+    snap_target_rg: "{{ snap_cfg.resource_group or (snap_vm.resource_group | default('')) }}"
+    snap_vm_safe_name: "{{ (snap_vm.name | default('') | regex_replace('[^A-Za-z0-9-]', ''))[:40] }}"
+    # `az login --identity --client-id` exists from Azure CLI 2.69.0 on;
+    # older versions take the client id of a user-assigned identity as
+    # --username.
+    snap_login_identity_args: >-
+      {{ [] if snap_cfg.client_id == ''
+         else ([('--client-id' if (snap_az_version | default('0') is version('2.69.0', '>=')) else '--username'),
+                snap_cfg.client_id]) }}
+    # OS disk first, then every data disk (role data<LUN>) when
+    # SNAPSHOT_DISKS=all. The name is deterministic:
+    #   samurai-<vm, 40 chars>-<os|dataLUN>-<label>
+    snap_disks: >-
+      {%- set ns = namespace(out=[]) -%}
+      {%- set os = snap_storage.osDisk | default({}) -%}
+      {%- set ns.out = ns.out + [{
+            'role': 'os',
+            'name': os.name | default(''),
+            'id': (os.managedDisk | default({})).id | default(''),
+            'size_gb': os.diskSizeGB | default('') | string,
+            'snapshot_name': 'samurai-' ~ snap_vm_safe_name ~ '-os-' ~ snap_cfg.label
+          }] -%}
+      {%- if snap_cfg.disks == 'all' -%}
+      {%- for d in snap_storage.dataDisks | default([]) -%}
+      {%- set ns.out = ns.out + [{
+            'role': 'data' ~ (d.lun | default(loop.index0) | string),
+            'name': d.name | default(''),
+            'id': (d.managedDisk | default({})).id | default(''),
+            'size_gb': d.diskSizeGB | default('') | string,
+            'snapshot_name': 'samurai-' ~ snap_vm_safe_name ~ '-data' ~ (d.lun | default(loop.index0) | string) ~ '-' ~ snap_cfg.label
+          }] -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {{ ns.out }}
+
+  tasks:
+    - name: "Capture the execution start (UTC, controller-side)"
+      ansible.builtin.set_fact:
+        snap_started_at: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime(utc=true) }}"
+        snap_started_epoch: "{{ now().timestamp() | int }}"
+
+    - name: "Read IMDS, ensure az, log in and snapshot the disks"
+      block:
+
+        # ---- Phase 1: reachability ------------------------------------------
+        # rescue does not catch an unreachable host: the setup ignores it and
+        # the next task turns it into an ordinary failure. Play 4 pings the
+        # host again so that the recap still says unreachable.
+        - name: "Gather minimal facts (an unreachable host is recorded, not skipped)"
+          ansible.builtin.setup:
+            gather_subset:
+              - "!all"
+          ignore_unreachable: true
+          register: snap_facts
+
+        - name: "Record that the host was unreachable"
+          ansible.builtin.set_fact:
+            snap_unreachable: true
+          when: snap_facts.unreachable | default(false)
+
+        - name: "Fail when the host is unreachable"
+          ansible.builtin.fail:
+            msg: >-
+              Host {{ inventory_hostname }} is unreachable:
+              {{ snap_facts.msg | default('connection failed') }}
+          when: snap_unreachable | default(false)
+
+        # ---- Phase 2: instance metadata (IMDS) ------------------------------
+        # no_log: the instance document also carries userData and the SSH
+        # public keys of the VM. Only the fields below leave this task.
+        - name: "Read the Azure instance metadata (IMDS)"
+          ansible.builtin.uri:
+            url: "http://169.254.169.254/metadata/instance?api-version=2021-02-01"
+            headers:
+              Metadata: "true"
+            use_proxy: false
+            timeout: 10
+            return_content: true
+          register: snap_imds
+          failed_when: false
+          changed_when: false
+          no_log: true
+
+        - name: "Fail when IMDS did not answer (not an Azure VM, or 169.254.169.254 is blocked)"
+          ansible.builtin.fail:
+            msg: >-
+              The Azure instance metadata service did not return the instance
+              document on {{ inventory_hostname }} (HTTP status
+              {{ snap_imds.status | default('none') }}). This playbook only
+              works on an Azure VM that reaches http://169.254.169.254.
+          when: (snap_imds.status | default(0) | int) != 200 or (snap_imds.json | default({})).compute is not defined
+
+        - name: "Keep the VM and disk fields of the instance metadata"
+          ansible.builtin.set_fact:
+            snap_vm:
+              name: "{{ snap_imds.json.compute.name | default('') }}"
+              subscription_id: "{{ snap_imds.json.compute.subscriptionId | default('') }}"
+              resource_group: "{{ snap_imds.json.compute.resourceGroupName | default('') }}"
+              location: "{{ snap_imds.json.compute.location | default('') }}"
+              vm_id: "{{ snap_imds.json.compute.vmId | default('') }}"
+            snap_storage:
+              osDisk: "{{ snap_imds.json.compute.storageProfile.osDisk | default({}) }}"
+              dataDisks: "{{ snap_imds.json.compute.storageProfile.dataDisks | default([]) }}"
+
+        - name: "Fail when the instance metadata is incomplete"
+          ansible.builtin.fail:
+            msg: >-
+              The instance metadata of {{ inventory_hostname }} has no
+              subscription, resource group, VM name or location.
+          when: >-
+            snap_vm.name == '' or snap_vm.subscription_id == '' or
+            snap_vm.resource_group == '' or snap_vm.location == ''
+
+        - name: "Fail when a selected disk is not a managed disk"
+          ansible.builtin.fail:
+            msg: >-
+              VM {{ snap_vm.name }} has disks with no managed disk id in the
+              instance metadata (unmanaged or ephemeral disk):
+              {{ snap_disks | selectattr('id', 'equalto', '') | map(attribute='role') | join(', ') }}.
+              They cannot be snapshotted; nothing was created.
+          when: (snap_disks | selectattr('id', 'equalto', '') | list | length) > 0
+
+        - name: "Show the VM and the disks selected for snapshot"
+          ansible.builtin.debug:
+            msg: >-
+              VM {{ snap_vm.name }} in {{ snap_vm.resource_group }}
+              ({{ snap_vm.location }}). Snapshots go to resource group
+              {{ snap_target_rg }}:
+              {{ snap_disks | map(attribute='snapshot_name') | join(', ') }}
+
+        # ---- Phase 3: Azure CLI ---------------------------------------------
+        # Created before the first az call: az writes its profile, logs and
+        # caches under AZURE_CONFIG_DIR, so nothing lands in ~/.azure.
+        - name: "Create the private Azure CLI configuration directory"
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: samurai-az-
+          register: snap_az_config_dir
+          # Housekeeping of this run, removed in `always`: not a host change.
+          changed_when: false
+
+        - name: "Check whether the Azure CLI is installed"
+          ansible.builtin.command:
+            argv: [az, version, --output, json]
+          environment: "{{ snap_az_env }}"
+          register: snap_az_probe
+          changed_when: false
+          failed_when: false
+
+        - name: "Fail when the Azure CLI is missing and INSTALL_AZURE_CLI is false"
+          ansible.builtin.fail:
+            msg: >-
+              The Azure CLI (az) is not installed on {{ inventory_hostname }}
+              and INSTALL_AZURE_CLI is false. Install it
+              (https://learn.microsoft.com/cli/azure/install-azure-cli-linux)
+              or set INSTALL_AZURE_CLI=true.
+          when:
+            - (snap_az_probe.rc | default(1)) != 0
+            - not (snap_cfg.install_cli | bool)
+
+        - name: "Install the Azure CLI from the Microsoft repository"
+          when: (snap_az_probe.rc | default(1)) != 0
+          block:
+            - name: "Fail when the automatic installation does not support this OS"
+              ansible.builtin.fail:
+                msg: >-
+                  The Azure CLI (az) is not installed on {{ inventory_hostname }}
+                  and the automatic installation supports only RHEL-like 8 and 9
+                  (found {{ ansible_distribution | default('unknown') }}
+                  {{ ansible_distribution_version | default('') }}). Install az
+                  manually: https://learn.microsoft.com/cli/azure/install-azure-cli-linux
+              when: >-
+                (ansible_os_family | default('')) != 'RedHat' or
+                (ansible_distribution_major_version | default('') | string) not in ['8', '9']
+
+            # The RPM installs about 500 MB under /usr/lib64/az and pulls
+            # python3.12 from the distribution; dnf downloads about 110 MB
+            # into /var/cache first. `/` is small on the lab RHEL images, so
+            # the space is measured where the files really go.
+            - name: "Measure the free space where the Azure CLI is installed"
+              ansible.builtin.command:
+                argv: [df, -Pm, /usr/lib64, /var/cache]
+              register: snap_df
+              changed_when: false
+
+            - name: "Compute the free space against the minimum"
+              ansible.builtin.set_fact:
+                snap_space:
+                  usr_mount: "{{ snap_df.stdout_lines[1].split()[5] }}"
+                  usr_free_mb: "{{ snap_df.stdout_lines[1].split()[3] | int }}"
+                  cache_mount: "{{ snap_df.stdout_lines[2].split()[5] }}"
+                  cache_free_mb: "{{ snap_df.stdout_lines[2].split()[3] | int }}"
+                  usr_need_mb: "{{ snap_cfg.min_free_mb | int }}"
+                  cache_need_mb: 200
+
+            - name: "Fail when there is not enough free space for the Azure CLI"
+              ansible.builtin.fail:
+                msg: >-
+                  Not enough free space to install the Azure CLI on
+                  {{ inventory_hostname }}: {{ snap_space.usr_mount }} has
+                  {{ snap_space.usr_free_mb }} MB free and
+                  {{ snap_space.cache_mount }} has {{ snap_space.cache_free_mb }} MB
+                  free; needed {{ snap_space.usr_need_mb }} MB for /usr/lib64 and
+                  {{ snap_space.cache_need_mb }} MB for /var/cache
+                  (AZURE_CLI_MIN_FREE_MB). Nothing was installed.
+              when: >-
+                (snap_space.usr_free_mb | int) < (snap_space.usr_need_mb | int) or
+                (snap_space.cache_free_mb | int) < (snap_space.cache_need_mb | int) or
+                (snap_space.usr_mount == snap_space.cache_mount and
+                 (snap_space.usr_free_mb | int) < ((snap_space.usr_need_mb | int) + (snap_space.cache_need_mb | int)))
+
+            - name: "Import the Microsoft package signing key"
+              ansible.builtin.command:
+                argv: [rpm, --import, "{{ snap_cfg.gpg_key_url }}"]
+              become: true
+              changed_when: true
+
+            # includepkgs: this repository can only ever provide azure-cli,
+            # so it does not change what a later `dnf update` does to any
+            # other package of the host.
+            - name: "Write the Azure CLI repository file"
+              ansible.builtin.copy:
+                dest: /etc/yum.repos.d/samurai-azure-cli.repo
+                owner: root
+                group: root
+                mode: "0644"
+                content: |
+                  [samurai-azure-cli]
+                  name=Azure CLI (Microsoft) - added by SamurAI Shield
+                  baseurl={{ snap_cfg.repo_baseurl or ('https://packages.microsoft.com/rhel/' ~ ansible_distribution_major_version ~ '/prod/') }}
+                  enabled=1
+                  gpgcheck=1
+                  gpgkey={{ snap_cfg.gpg_key_url }}
+                  includepkgs=azure-cli
+              become: true
+
+            - name: "Install the azure-cli package"
+              ansible.builtin.command:
+                argv: [dnf, -y, install, azure-cli]
+              become: true
+              register: snap_az_install
+              changed_when: true
+
+            - name: "Record that this run installed the Azure CLI"
+              ansible.builtin.set_fact:
+                snap_az_installed_by_playbook: true
+
+            - name: "Check the Azure CLI after the installation"
+              ansible.builtin.command:
+                argv: [az, version, --output, json]
+              environment: "{{ snap_az_env }}"
+              register: snap_az_probe_after
+              changed_when: false
+
+        - name: "Record the Azure CLI version"
+          ansible.builtin.set_fact:
+            snap_az_version: >-
+              {{ ((snap_az_probe_after.stdout if (snap_az_probe_after.stdout | default('')) != ''
+                   else snap_az_probe.stdout) | from_json)['azure-cli'] }}
+
+        # ---- Phase 4: managed identity login --------------------------------
+        - name: "Log in to Azure with the VM managed identity"
+          ansible.builtin.command:
+            argv: "{{ ['az', 'login', '--identity', '--output', 'none'] + snap_login_identity_args }}"
+          environment: "{{ snap_az_env }}"
+          register: snap_login
+          changed_when: false
+          failed_when: false
+
+        - name: "Fail when the managed identity login did not work"
+          ansible.builtin.fail:
+            msg: >-
+              az login --identity failed on {{ inventory_hostname }}:
+              {{ (snap_login.stderr | default('') | trim).split() | join(' ') | truncate(600) }}
+              Check that VM {{ snap_vm.name }} has a managed identity
+              {{ '(AZURE_MI_CLIENT_ID ' ~ snap_cfg.client_id ~ ')' if snap_cfg.client_id != '' else '(system-assigned)' }}
+              and that the identity has a role on resource group
+              {{ snap_target_rg }} (an identity with no role sees no subscription).
+          when: snap_login.rc != 0
+
+        - name: "Select the subscription of the VM"
+          ansible.builtin.command:
+            argv: [az, account, set, --subscription, "{{ snap_vm.subscription_id }}"]
+          environment: "{{ snap_az_env }}"
+          changed_when: false
+
+        # ---- Phase 5: snapshots ---------------------------------------------
+        - name: "Look for snapshots that already exist with the deterministic names"
+          ansible.builtin.command:
+            argv:
+              - az
+              - snapshot
+              - show
+              - --resource-group
+              - "{{ snap_target_rg }}"
+              - --name
+              - "{{ item.snapshot_name }}"
+              - --query
+              - "{{ snap_show_query }}"
+              - --output
+              - json
+          environment: "{{ snap_az_env }}"
+          register: snap_existing
+          loop: "{{ snap_disks }}"
+          loop_control:
+            label: "{{ item.role }} -> {{ item.snapshot_name }}"
+          changed_when: false
+          failed_when: false
+
+        # plan per disk: absent (create), existing (same name, same source
+        # disk: reuse), name_conflict (same name, other source), failed_before
+        # (an earlier snapshot with this name ended Failed), error (could
+        # not read: usually a missing role).
+        - name: "Decide what to do for each disk"
+          ansible.builtin.set_fact:
+            snap_plan: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for r in snap_existing.results -%}
+              {%- set err = (r.stderr | default('') | trim).split() | join(' ') | truncate(500) -%}
+              {%- set plan = 'error' -%}
+              {%- if (r.rc | default(1)) == 0 -%}
+              {%- set cur = r.stdout | from_json -%}
+              {%- if (cur.sourceResourceId | default('') | lower) != (r.item.id | lower) -%}
+              {%- set plan = 'name_conflict' -%}
+              {%- elif (cur.provisioningState | default('')) in ['Failed', 'Canceled'] -%}
+              {%- set plan = 'failed_before' -%}
+              {%- else -%}
+              {%- set plan = 'existing' -%}
+              {%- endif -%}
+              {%- elif 'ResourceNotFound' in err or 'was not found' in err -%}
+              {%- set plan = 'absent' -%}
+              {%- endif -%}
+              {%- set ns.out = ns.out + [r.item | combine({'plan': plan, 'lookup_error': (err if plan == 'error' else '')})] -%}
+              {%- endfor -%}
+              {{ ns.out }}
+
+        - name: "Fail when a snapshot name cannot be used (nothing is created)"
+          ansible.builtin.fail:
+            msg: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for d in snap_plan -%}
+              {%- set where = d.snapshot_name ~ ' in ' ~ snap_target_rg -%}
+              {%- if d.plan == 'name_conflict' -%}
+              {%- set ns.out = ns.out + [where ~ ' already exists but comes from another disk; choose another SNAPSHOT_LABEL'] -%}
+              {%- elif d.plan == 'failed_before' -%}
+              {%- set ns.out = ns.out + [where ~ ' already exists in a failed state; delete it and run again'] -%}
+              {%- elif d.plan == 'error' -%}
+              {%- set ns.out = ns.out + ['could not read ' ~ where ~ ' (the identity needs Microsoft.Compute/snapshots/read): '
+                                         ~ d.lookup_error] -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {{ ns.out | join(' | ') }}
+          when: (snap_plan | rejectattr('plan', 'in', ['absent', 'existing']) | list | length) > 0
+
+        # Still crash-consistent: nothing is stopped or frozen. sync only
+        # shortens the list of writes that were still in memory.
+        - name: "Flush the filesystem buffers before the snapshot"
+          when:
+            - snap_cfg.sync | bool
+            - (snap_plan | selectattr('plan', 'equalto', 'absent') | list | length) > 0
+          block:
+            - name: "Run sync"
+              ansible.builtin.command:
+                argv: [sync]
+              changed_when: false
+              timeout: 120
+
+            - name: "Record that sync ran"
+              ansible.builtin.set_fact:
+                snap_sync_done: true
+          rescue:
+            - name: "Record that sync did not finish (the snapshot is still taken)"
+              ansible.builtin.set_fact:
+                snap_warnings: >-
+                  {{ snap_warnings + ['sync did not finish within 120 seconds or failed; the snapshot was taken without it (crash-consistent)'] }}
+
+        # --no-wait: every disk starts at once and the wait below owns the
+        # timeout. --location: without it az uses the location of the
+        # resource group, which may differ from the location of the disk.
+        - name: "Create the snapshot of each disk that has none yet"
+          ansible.builtin.command:
+            argv: >-
+              {{ ['az', 'snapshot', 'create',
+                  '--resource-group', snap_target_rg,
+                  '--name', item.snapshot_name,
+                  '--source', item.id,
+                  '--location', snap_vm.location,
+                  '--incremental', (snap_cfg.incremental | bool | string | lower)]
+                 + (['--sku', (snap_cfg.sku or 'Standard_LRS')] if (snap_cfg.sku != '' or not (snap_cfg.incremental | bool)) else [])
+                 + ['--no-wait', '--output', 'none', '--tags',
+                    'samurai_source=samurai-shield',
+                    'samurai_vm=' ~ snap_vm.name,
+                    'samurai_disk=' ~ item.name,
+                    'samurai_disk_role=' ~ item.role,
+                    'samurai_label=' ~ snap_cfg.label,
+                    'samurai_created_utc=' ~ snap_started_at]
+                 + (['samurai_aap_job_id=' ~ snap_cfg.aap_job_id] if snap_cfg.aap_job_id != '' else []) }}
+          environment: "{{ snap_az_env }}"
+          register: snap_create
+          loop: "{{ snap_plan }}"
+          loop_control:
+            label: "{{ item.role }} -> {{ item.snapshot_name }}"
+          when: item.plan == 'absent'
+          changed_when: snap_create.rc == 0
+          failed_when: false
+
+        # A snapshot can report Succeeded while its data is still being
+        # copied in the background (Premium SSD v2 / Ultra disks):
+        # completionPercent has to reach 100 before it can restore a disk.
+        # ignore_errors: a snapshot that is not ready in time is reported per
+        # disk by the tasks below, with its last state.
+        - name: "Wait for every snapshot to reach provisioningState=Succeeded"
+          ansible.builtin.command:
+            argv:
+              - az
+              - snapshot
+              - show
+              - --resource-group
+              - "{{ snap_target_rg }}"
+              - --name
+              - "{{ item.item.snapshot_name }}"
+              - --query
+              - "{{ snap_show_query }}"
+              - --output
+              - json
+          environment: "{{ snap_az_env }}"
+          register: snap_wait
+          loop: "{{ snap_create.results }}"
+          loop_control:
+            label: "{{ item.item.role }} -> {{ item.item.snapshot_name }}"
+          when: item.item.plan == 'existing' or (item.rc | default(1)) == 0
+          changed_when: false
+          failed_when: false
+          ignore_errors: true
+          retries: "{{ snap_wait_retries | int }}"
+          delay: "{{ snap_poll_seconds | int }}"
+          until: >-
+            (snap_wait.rc | default(1)) == 0 and (
+              (snap_wait.stdout | from_json).provisioningState in ['Failed', 'Canceled']
+              or (
+                (snap_wait.stdout | from_json).provisioningState == 'Succeeded'
+                and ((snap_wait.stdout | from_json).completionPercent | default(none) is none
+                     or ((snap_wait.stdout | from_json).completionPercent | float) >= 100)
+              )
+            )
+
+        - name: "Build the result of each disk"
+          ansible.builtin.set_fact:
+            snap_results: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for w in snap_wait.results -%}
+              {%- set c = w.item -%}
+              {%- set d = c.item -%}
+              {%- set created = (d.plan == 'absent' and (c.rc | default(1)) == 0) -%}
+              {%- set cur = (w.stdout | from_json) if ((w.rc | default(1)) == 0 and (w.stdout | default('')) != '') else {} -%}
+              {%- set state = cur.provisioningState | default('') -%}
+              {%- set pct = cur.completionPercent | default(none) -%}
+              {%- set done = (state == 'Succeeded' and (pct is none or (pct | float) >= 100)) -%}
+              {%- set waited = 'after ' ~ snap_cfg.timeout_seconds ~ ' seconds' -%}
+              {%- set read_error = (w.stderr | default('') | trim).split() | join(' ') | truncate(500) -%}
+              {%- if d.plan == 'absent' and not created -%}
+              {%- set error = 'az snapshot create failed: ' ~ ((c.stderr | default('') | trim).split() | join(' ') | truncate(500)) -%}
+              {%- elif done -%}
+              {%- set error = '' -%}
+              {%- elif state == '' -%}
+              {%- set error = 'the snapshot could not be read ' ~ waited ~ ': ' ~ read_error -%}
+              {%- elif state in ['Failed', 'Canceled'] -%}
+              {%- set error = 'the snapshot ended in provisioningState=' ~ state -%}
+              {%- else -%}
+              {%- set error = 'the snapshot was not ready ' ~ waited
+                              ~ ' (provisioningState=' ~ state ~ ', completionPercent=' ~ pct ~ ')' -%}
+              {%- endif -%}
+              {%- set ns.out = ns.out + [{
+                    'disk_role': d.role,
+                    'disk_name': d.name,
+                    'disk_id': d.id,
+                    'disk_size_gb': d.size_gb,
+                    'snapshot_name': d.snapshot_name,
+                    'snapshot_id': cur.id | default(''),
+                    'provisioning_state': state or 'unknown',
+                    'completion_percent': '' if pct is none else (pct | string),
+                    'incremental': cur.incremental | default('') | string | lower,
+                    'time_created': cur.timeCreated | default(''),
+                    'action': ('created' if created else ('reused' if d.plan == 'existing' else 'not_created')),
+                    'succeeded': (error == ''),
+                    'error': error
+                  }] -%}
+              {%- endfor -%}
+              {{ ns.out }}
+
+        - name: "Fail when any snapshot did not end Succeeded"
+          ansible.builtin.fail:
+            msg: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for s in snap_results | rejectattr('succeeded') -%}
+              {%- set ns.out = ns.out + [s.snapshot_name ~ ' (disk ' ~ s.disk_name ~ '): ' ~ s.error] -%}
+              {%- endfor -%}
+              {{ ns.out | join(' | ') }}
+          when: (snap_results | rejectattr('succeeded') | list | length) > 0
+
+        - name: "Mark the execution as completed"
+          ansible.builtin.set_fact:
+            snap_execution_status: "completed"
+
+      rescue:
+        - name: "Record the failure"
+          ansible.builtin.set_fact:
+            snap_execution_status: "failed"
+            snap_failure_reason: >-
+              {%- set r = ansible_failed_result | default({}) -%}
+              {%- set detail = (r.stderr | default('') | trim) or (r.msg | default('unknown failure') | string | trim) -%}
+              {{ ((ansible_failed_task.name | default('task')) ~ ': ' ~ (detail.split() | join(' '))) | truncate(1200) }}
+
+      always:
+        # The az session of this run goes away with the directory. A host
+        # that dropped cannot be cleaned and must not fail again here.
+        - name: "Remove the private Azure CLI configuration directory"
+          ansible.builtin.file:
+            path: "{{ snap_az_config_dir.path }}"
+            state: absent
+          when:
+            - (snap_az_config_dir.path | default('')) != ''
+            - not (snap_unreachable | default(false) | bool)
+          ignore_unreachable: true
+          changed_when: false
+          failed_when: false
+          register: snap_cleanup
+
+        - name: "Warn when the private Azure CLI directory could not be removed"
+          ansible.builtin.set_fact:
+            snap_warnings: >-
+              {{ snap_warnings + ['could not remove ' ~ (snap_az_config_dir.path | default('')) ~ ' on the host; remove it by hand'] }}
+          when: >-
+            (snap_cleanup.unreachable | default(false)) or
+            ((snap_cleanup.state | default('absent')) != 'absent' and not (snap_cleanup.skipped | default(false)))
+
+        - name: "Build the host summary"
+          ansible.builtin.set_fact:
+            host_summary:
+              host: "{{ inventory_hostname }}"
+              status: "{{ 'completed' if (snap_execution_status | default('failed')) == 'completed' else 'failed' }}"
+              unreachable: "{{ snap_unreachable | default(false) | bool }}"
+              failure_reason: "{{ snap_failure_reason | default('') }}"
+              vm_name: "{{ snap_vm.name | default('') }}"
+              subscription_id: "{{ snap_vm.subscription_id | default('') }}"
+              resource_group: "{{ snap_vm.resource_group | default('') }}"
+              location: "{{ snap_vm.location | default('') }}"
+              snapshot_resource_group: "{{ snap_target_rg }}"
+              snapshot_label: "{{ snap_cfg.label }}"
+              snapshot_type: "{{ 'incremental' if (snap_cfg.incremental | bool) else 'full' }}"
+              disk_scope: "{{ snap_cfg.disks }}"
+              consistency: "{{ 'crash-consistent after sync' if (snap_sync_done | default(false)) else 'crash-consistent' }}"
+              aap_job_id: "{{ snap_cfg.aap_job_id }}"
+              azure_cli_version: "{{ snap_az_version | default('') }}"
+              azure_cli_installed_by_this_run: "{{ snap_az_installed_by_playbook | default(false) | bool }}"
+              disks: >-
+                {%- set ns = namespace(out=[]) -%}
+                {%- if snap_vm is defined -%}
+                {%- for d in snap_disks -%}
+                {%- set ns.out = ns.out + [{'role': d.role, 'name': d.name, 'id': d.id, 'size_gb': d.size_gb}] -%}
+                {%- endfor -%}
+                {%- endif -%}
+                {{ ns.out }}
+              snapshots: "{{ snap_results | default([]) }}"
+              snapshot_ids: "{{ snap_results | default([]) | map(attribute='snapshot_id') | reject('equalto', '') | list }}"
+              warnings: "{{ snap_warnings }}"
+              started_at: "{{ snap_started_at }}"
+              finished_at: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime(utc=true) }}"
+              duration_seconds: "{{ (now().timestamp() | int) - (snap_started_epoch | int) }}"
+
+
+- name: "SamurAI :: azure-vm-snapshot :: emit consolidated stdout JSON"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: "Collect the host summary"
+      ansible.builtin.set_fact:
+        snap_all_summaries: >-
+          {{
+            groups['samurai_azure_snapshot_targets'] | default([])
+            | map('extract', hostvars, 'host_summary')
+            | select('defined') | list
+          }}
+
+    - name: "Build the samurai_shield_result block"
+      ansible.builtin.set_fact:
+        samurai_shield_result:
+          playbook: "azure_vm_disk_snapshot"
+          status: >-
+            {{ 'completed' if ((snap_all_summaries | length) > 0 and
+                               (snap_all_summaries | rejectattr('status', 'equalto', 'completed') | list | length) == 0)
+               else 'failed' }}
+          host_count: "{{ snap_all_summaries | length }}"
+          hosts: "{{ snap_all_summaries }}"
+
+    - name: "Print the SamurAI Shield JSON to stdout"
+      ansible.builtin.debug:
+        msg: "{{ {'samurai_shield_result': samurai_shield_result} | to_nice_json }}"
+
+    - name: "Publish the result as workflow stat"
+      ansible.builtin.set_stats:
+        data:
+          samurai_shield_result: "{{ samurai_shield_result }}"
+        aggregate: false
+        per_host: false
+
+
+# The rescue of play 2 recovers the host so that the summary can be built and
+# printed. Without this play the job would end successful in AAP with a
+# failed snapshot, and the job status is the outcome the product reads.
+- name: "SamurAI :: azure-vm-snapshot :: fail the host when the snapshot did not succeed"
+  hosts: samurai_azure_snapshot_targets
+  gather_facts: false
+  tasks:
+    - name: "Re-check a host that was unreachable in play 2"
+      ansible.builtin.ping:
+      when: snap_unreachable | default(false) | bool
+
+    - name: "Fail the host when the execution did not end completed"
+      ansible.builtin.fail:
+        msg: >-
+          Snapshot failed on {{ inventory_hostname }}:
+          {{ snap_failure_reason | default('the execution did not reach the end') }}
+      when: (snap_execution_status | default('failed')) != 'completed'

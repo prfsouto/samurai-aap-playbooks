@@ -16,6 +16,7 @@ immutable infrastructure workflows.
 | Upgrade the Tomcat server component | [tomcat_update_with_evidence.yml](playbooks/tomcat_update_with_evidence.yml) | <a name="tomcat_update_with_evidenceyml"></a>[Reference](docs/remediation.md#tomcat_update_with_evidenceyml) |
 | Replace a vulnerable Java library | [java_library_patch_with_evidence.yml](playbooks/java_library_patch_with_evidence.yml) | <a name="java_library_patch_with_evidenceyml"></a>[Reference](docs/remediation.md#java_library_patch_with_evidenceyml) |
 | Collect installed RPM package evidence | [linux_rpm_package.yml](playbooks/vulnerability_validation/linux_rpm_package.yml) | <a name="vulnerability_validationlinux_rpm_packageyml"></a>[Reference](docs/remediation.md#vulnerability_validationlinux_rpm_packageyml) |
+| Snapshot the disks of an Azure VM before a remediation | [azure_vm_disk_snapshot.yml](playbooks/azure_vm_disk_snapshot.yml) | <a name="azure_vm_disk_snapshotyml"></a>[Reference](docs/remediation.md#azure_vm_disk_snapshotyml) |
 
 <a name="job-template-survey"></a><a name="aap-setup-checklist"></a>
 For the Windows Job Template, see the [survey](docs/remediation.md#job-template-survey)
@@ -31,6 +32,13 @@ For immutable infrastructure, see the [image build](playbooks/image_build.yml),
 [AWS replacement](playbooks/aws_replacement.yml) entry points. The
 [Azure demonstration](immutable/azure/legacy-to-immutable-rebuild/README.md)
 has its own setup and workflow guide.
+
+The [Azure VM disk snapshot](docs/remediation.md#azure_vm_disk_snapshotyml)
+playbook is a procedure step, not a remediation: SamurAI Shield runs it before
+the patch and sends only `HOSTNAMES`. It runs `az` on the VM with the VM
+managed identity, so the identity needs a role on the resource group and the
+Azure CLI must be on the host (the playbook installs it on RHEL-like 8/9 unless
+`INSTALL_AZURE_CLI=false`).
 
 ## Repository layout
 

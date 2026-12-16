@@ -638,3 +638,222 @@ engine. Apply it the same way as the [Windows survey](#job-template-survey) and 
 launch → Extra variables** enabled on the Job Template, otherwise the engine's
 extra-vars are discarded. The Job Template needs only a machine (SSH) credential; its inventory
 is not used.
+
+## azure_vm_disk_snapshot.yml
+
+Takes a snapshot of the managed disks of **one Azure VM, from inside the VM
+itself**, with the Azure CLI and the VM managed identity. It is the playbook
+behind a "Before the remediation" step of the Asset Procedures Orchestration
+(ADR-0037): the product launches it through AAP before the patch, so there is
+a restore point taken minutes before the change.
+
+It reads the instance metadata (IMDS), logs in with `az login --identity`,
+creates one snapshot per selected disk and waits for
+`provisioningState=Succeeded`. It never stops a service, never reboots and
+never changes a disk. The only change it can make to the host is installing
+the Azure CLI when it is missing (see [Azure CLI](#azure-cli-on-the-host)).
+
+**Contract with SamurAI Shield.** The product launches the step through the
+remediation-engine `launch-direct` route and sends **only `HOSTNAMES`**, with
+one host resolved by the server from the asset. Every other value is a
+playbook default or a fixed value in the Job Template extra variables. The
+outcome of the step is the job status in AAP:
+
+- the job succeeds only when every selected disk has a snapshot in
+  `provisioningState=Succeeded` (and `completionPercent` 100 when Azure
+  reports it);
+- anything else ends the job failed. The `rescue` keeps the host alive long
+  enough to print the structured result, and a last play fails it. There is no
+  partial success: when one disk of three fails, the job fails and the result
+  lists the two snapshots that were created.
+
+An unreachable host is recorded (`unreachable: true`) and shows as
+`unreachable` in the PLAY RECAP. `HOSTNAMES` with more than one host fails
+before anything runs.
+
+**Job Template.** Playbook `playbooks/azure_vm_disk_snapshot.yml`, a machine
+(SSH) credential for the VM and any inventory (the playbook builds its own from
+`HOSTNAMES`). Enable **Prompt on launch → Extra variables**
+(`ask_variables_on_launch`), otherwise the engine refuses to launch because the
+template cannot take `HOSTNAMES`. No Azure credential is attached: the VM
+authenticates with its own identity. Survey for manual runs:
+[azure_vm_disk_snapshot.survey_spec.json](../playbooks/azure_vm_disk_snapshot.survey_spec.json);
+example variables:
+[azure_vm_disk_snapshot.sample_extra_vars.yml](../playbooks/azure_vm_disk_snapshot.sample_extra_vars.yml).
+The connection user needs `sudo` only for the Azure CLI installation.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HOSTNAMES` | required | Exactly one host (IP or hostname). |
+| `SNAPSHOT_DISKS` | `all` | `all` = OS disk and every data disk; `os` = OS disk only. |
+| `SNAPSHOT_INCREMENTAL` | `true` | `true` = incremental snapshot; `false` = full snapshot. |
+| `SNAPSHOT_SKU` | empty | `Standard_LRS`, `Standard_ZRS` or `Premium_LRS`. Empty: Azure default for incremental, `Standard_LRS` for full. |
+| `SNAPSHOT_RESOURCE_GROUP` | empty | Where the snapshots are created. Empty = the resource group of the VM. |
+| `SNAPSHOT_LABEL` | empty | Last part of the snapshot name. Empty = UTC date `YYYYMMDD`. |
+| `SNAPSHOT_TIMEOUT_SECONDS` | `900` | Wait for `Succeeded`, per disk (30 to 14400). |
+| `SNAPSHOT_SYNC` | `true` | Run `sync` on the host right before the snapshot. |
+| `AZURE_MI_CLIENT_ID` | empty | Empty = system-assigned identity; client id of a user-assigned identity otherwise. |
+| `INSTALL_AZURE_CLI` | `true` | Install the Azure CLI when `az` is missing. `false` = fail with a clear message. |
+| `AZURE_CLI_MIN_FREE_MB` | `800` | Free space required where `/usr/lib64` lives before the installation (plus 200 MB where `/var/cache` lives). |
+| `AZURE_CLI_REPO_BASEURL` | empty | Empty = `https://packages.microsoft.com/rhel/<major>/prod/`. |
+| `AZURE_CLI_GPG_KEY_URL` | `https://packages.microsoft.com/keys/microsoft.asc` | Signing key of the repository. |
+
+**Names, tags and idempotency.** The snapshot name is deterministic:
+`samurai-<vm name, 40 characters>-<os|data<LUN>>-<label>`, for example
+`samurai-vm1-samurai-os-20261216` and `samurai-vm1-samurai-data0-20261216`.
+With the default label there is one snapshot per disk per UTC day. A run that
+finds a snapshot with the same name, from the same disk, reports it as
+`reused` and creates nothing; if it is still being created, the run waits for
+it. A snapshot with the same name from another disk, or left in a failed
+state, fails the job and nothing is created. Mind the consequence of the
+default: a second remediation on the same day reuses the snapshot taken before
+the first one. Set `SNAPSHOT_LABEL` when each run must have its own.
+
+Every snapshot carries the tags `samurai_source=samurai-shield`,
+`samurai_vm`, `samurai_disk`, `samurai_disk_role`, `samurai_label`,
+`samurai_created_utc` and, when the run comes from AAP, `samurai_aap_job_id`.
+
+**Retention.** The playbook never deletes a snapshot. To list and remove what
+it created:
+
+```bash
+az snapshot list -g <resource-group> \
+  --query "[?tags.samurai_source=='samurai-shield'].{name:name, created:timeCreated, disk:tags.samurai_disk, job:tags.samurai_aap_job_id}" -o table
+az snapshot delete -g <resource-group> -n samurai-vm1-samurai-os-20261216
+```
+
+**Consistency.** The snapshot is crash-consistent: it is taken with the VM
+running and nothing stopped or frozen. With `SNAPSHOT_SYNC=true` the playbook
+runs `sync` first, which only shortens the list of writes still in memory. If
+`sync` does not finish in 120 seconds the snapshot is taken anyway and the
+result carries a warning. Snapshots of different disks are not taken at the
+same instant, so an application that spreads one transaction over two disks is
+not covered. There is no `fsfreeze`: freezing `/` from inside the VM would
+also freeze the Azure CLI that creates the snapshot.
+
+### Managed identity and roles
+
+The VM needs a managed identity that can create snapshots in the target
+resource group and use the source disks. The built-in roles that cover it:
+
+```bash
+# system-assigned identity of the VM (enable it first if the VM has none)
+az vm identity assign -g <resource-group> -n <vm-name>
+PRINCIPAL_ID=$(az vm show -g <resource-group> -n <vm-name> --query identity.principalId -o tsv)
+SCOPE=/subscriptions/<subscription-id>/resourceGroups/<resource-group>
+
+az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+  --role "Disk Snapshot Contributor" --scope "$SCOPE"
+az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+  --role "Disk Backup Reader" --scope "$SCOPE"
+```
+
+The lab run used these two roles. `Disk Snapshot Contributor` also allows
+deleting snapshots. For least privilege, a custom role with only these actions
+should replace the two above (not exercised in the lab):
+`Microsoft.Compute/disks/read`, `Microsoft.Compute/disks/beginGetAccess/action`,
+`Microsoft.Compute/snapshots/read` and `Microsoft.Compute/snapshots/write`.
+When a disk lives in another resource group, the disk actions are needed
+there too. With `SNAPSHOT_RESOURCE_GROUP` set, the snapshot actions are needed
+in that resource group.
+
+An identity with no role at all sees no subscription and `az login --identity`
+fails. A user-assigned identity works the same way: assign it to the VM and
+put its client id in `AZURE_MI_CLIENT_ID`.
+
+### Azure CLI on the host
+
+The playbook runs `az` on the VM. Its session lives in a temporary
+`AZURE_CONFIG_DIR`, removed at the end of the run, so the host's own `az`
+profile (`~/.azure`) is neither used nor changed, and no token is left on the
+host.
+
+When `az` is missing and `INSTALL_AZURE_CLI=true`, the playbook installs it on
+RHEL-like 8 and 9 (any other OS fails with a message asking for a manual
+installation):
+
+1. checks the free space where `/usr/lib64` and `/var/cache` live. The lab
+   RHEL images have a small `/` but `/usr` and `/var` are separate
+   filesystems, and that is where the files go. The RPM is about 50 MB to
+   download and about 500 MB installed under `/usr/lib64/az` (azure-cli
+   2.94.1, el8); with python3.12 the installation took about 640 MB on
+   AlmaLinux 8;
+2. imports the Microsoft signing key and writes
+   `/etc/yum.repos.d/samurai-azure-cli.repo` with `includepkgs=azure-cli`,
+   so the repository can never provide any other package to a later
+   `dnf update`;
+3. runs `dnf -y install azure-cli`.
+
+Side effect to know about: the el8 RPM depends on `python3.12`, which dnf
+installs from the distribution repositories. A newer ansible-core may then
+discover `/usr/bin/python3.12` as the interpreter of the host, and the
+legacy-to-immutable flow expects python3.12 to be absent on a source host
+(`playbooks/tasks/source_temporary_python.yml`). Set `INSTALL_AZURE_CLI=false`
+on hosts where that matters and install the CLI by another route.
+
+### Output
+
+Play 3 prints the result on stdout and publishes it as a job artifact
+(`set_stats`):
+
+```json
+{
+    "samurai_shield_result": {
+        "playbook": "azure_vm_disk_snapshot",
+        "status": "completed",
+        "host_count": 1,
+        "hosts": [
+            {
+                "host": "203.0.113.10",
+                "status": "completed",
+                "unreachable": false,
+                "failure_reason": "",
+                "vm_name": "vm1-samurai",
+                "subscription_id": "<subscription-id>",
+                "resource_group": "rg-samurai-lab",
+                "location": "eastus",
+                "snapshot_resource_group": "rg-samurai-lab",
+                "snapshot_label": "20261216",
+                "snapshot_type": "incremental",
+                "disk_scope": "all",
+                "consistency": "crash-consistent after sync",
+                "aap_job_id": "4242",
+                "azure_cli_version": "2.94.1",
+                "azure_cli_installed_by_this_run": false,
+                "disks": [
+                    {"role": "os", "name": "vm1-samurai_OsDisk_1_abc", "id": "/subscriptions/.../disks/vm1-samurai_OsDisk_1_abc", "size_gb": "64"}
+                ],
+                "snapshots": [
+                    {
+                        "disk_role": "os",
+                        "disk_name": "vm1-samurai_OsDisk_1_abc",
+                        "disk_id": "/subscriptions/.../disks/vm1-samurai_OsDisk_1_abc",
+                        "disk_size_gb": "64",
+                        "snapshot_name": "samurai-vm1-samurai-os-20261216",
+                        "snapshot_id": "/subscriptions/.../snapshots/samurai-vm1-samurai-os-20261216",
+                        "provisioning_state": "Succeeded",
+                        "completion_percent": "",
+                        "incremental": "true",
+                        "time_created": "2026-12-16T12:00:07+00:00",
+                        "action": "created",
+                        "succeeded": true,
+                        "error": ""
+                    }
+                ],
+                "snapshot_ids": ["/subscriptions/.../snapshots/samurai-vm1-samurai-os-20261216"],
+                "warnings": [],
+                "started_at": "2026-12-16T12:00:01Z",
+                "finished_at": "2026-12-16T12:00:38Z",
+                "duration_seconds": 37
+            }
+        ]
+    }
+}
+```
+
+`action` is `created`, `reused` (the snapshot already existed) or
+`not_created`. `completion_percent` is empty when Azure does not report it,
+which is the usual case for a snapshot that is ready as soon as it is
+`Succeeded`. On failure `status` is `failed`, `failure_reason` names the
+task and the cause (the Azure error text included), and each entry of
+`snapshots` has its own `error`.
