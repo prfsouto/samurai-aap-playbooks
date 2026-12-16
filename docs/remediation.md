@@ -748,8 +748,9 @@ az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-princi
   --role "Disk Backup Reader" --scope "$SCOPE"
 ```
 
-`Disk Snapshot Contributor` also allows deleting snapshots. For least
-privilege, use a custom role with only these actions instead of the two above:
+The lab run used these two roles. `Disk Snapshot Contributor` also allows
+deleting snapshots. For least privilege, a custom role with only these actions
+should replace the two above (not exercised in the lab):
 `Microsoft.Compute/disks/read`, `Microsoft.Compute/disks/beginGetAccess/action`,
 `Microsoft.Compute/snapshots/read` and `Microsoft.Compute/snapshots/write`.
 When a disk lives in another resource group, the disk actions are needed
@@ -831,7 +832,7 @@ Play 3 prints the result on stdout and publishes it as a job artifact
                         "snapshot_name": "samurai-vm1-samurai-os-20261216",
                         "snapshot_id": "/subscriptions/.../snapshots/samurai-vm1-samurai-os-20261216",
                         "provisioning_state": "Succeeded",
-                        "completion_percent": "100.0",
+                        "completion_percent": "",
                         "incremental": "true",
                         "time_created": "2026-12-16T12:00:07+00:00",
                         "action": "created",
@@ -851,6 +852,8 @@ Play 3 prints the result on stdout and publishes it as a job artifact
 ```
 
 `action` is `created`, `reused` (the snapshot already existed) or
-`not_created`. On failure `status` is `failed`, `failure_reason` names the
+`not_created`. `completion_percent` is empty when Azure does not report it,
+which is the usual case for a snapshot that is ready as soon as it is
+`Succeeded`. On failure `status` is `failed`, `failure_reason` names the
 task and the cause (the Azure error text included), and each entry of
 `snapshots` has its own `error`.
