@@ -360,6 +360,41 @@
     - inventory_collect_rhel_http is defined
     - not (inventory_collect_rhel_http.skipped | default(false) | bool)
   tags: [inventory_collect, collect, functional]
+- name: "[inventory_collect] Read signed external RPM headers on the bound origin"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - -c
+      - "{{ lookup('file', role_path + '/files/collect_external_rpm_origin.py') }}"
+    stdin: "{{ origin | to_json }}"
+  vars:
+    origin: "{{ inventory_collect_external_rpm_origin_request | default({}) }}"
+  register: inventory_collect_external_rpm_origin
+  become: false
+  changed_when: false
+  failed_when: false
+  timeout: 10
+  no_log: true
+  when:
+    - origin is mapping
+    - ansible_facts.distribution == 'RedHat'
+    - origin.release | default('') == ansible_facts.distribution_version
+    - origin.target_host | default('') == inventory_hostname
+    - ansible_facts.system_vendor | default('') == 'Amazon EC2'
+    - origin.instance_id | default('') == ansible_facts.board_asset_tag | default('')
+    - origin.organization_id | default(0) == inventory_collect_organization_id | int
+    - origin.execution_id | default('') == samurai_execution_id
+    - inventory_collect_package_usage_request is not defined
+  tags: [inventory_collect, collect]
+
+- name: "[inventory_collect] Keep external RPM proof in this origin document"
+  ansible.builtin.set_fact:
+    inventory_collect_functional: >-
+      {{ inventory_collect_functional | combine({'external_rpm_origin':
+          (inventory_collect_external_rpm_origin.stdout | from_json)}) }}
+  when: (inventory_collect_external_rpm_origin.rc | default(1)) == 0
+  no_log: true
+  tags: [inventory_collect, collect]
 
 # The chassis tag selects the metadata probe; it does not authorize cloud mutation.
 # Publish the guest observation for independent provider corroboration.
