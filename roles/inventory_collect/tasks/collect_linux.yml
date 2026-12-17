@@ -721,3 +721,44 @@
   when: (inventory_collect_candidate_kernel.rc | default(1)) == 0
   no_log: true
   tags: [inventory_collect, collect, package_usage]
+
+- name: "[inventory_collect] Read RPM Go build metadata on the bound validation candidate"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - -I
+      - -c
+      - "{{ lookup('file', role_path + '/files/collect_rpm_go_composition.py') }}"
+    stdin: "{{ {'packages': composition.packages, 'binding': binding} | to_json }}"
+  register: inventory_collect_rpm_go_composition
+  timeout: 12
+  become: false
+  changed_when: false
+  failed_when: false
+  no_log: true
+  vars:
+    usage: "{{ inventory_collect_package_usage_request | default({}) }}"
+    composition: "{{ usage.get('rpm_go_composition', {}) }}"
+    binding: "{{ usage.get('rpm_go_composition_binding', {}) }}"
+  when:
+    - (ansible_facts.distribution | default('')) == 'RedHat'
+    - (ansible_facts.architecture | default('')) == 'x86_64'
+    - usage is mapping and usage.get('enabled', false) is sameas true
+    - usage.purpose is not defined and usage.privileged_measurement is not defined
+    - composition is mapping and composition.get('schema') == 'samurai.rpm_go_composition_observation/v1'
+    - binding is mapping and usage.organization_id == inventory_collect_organization_id | int
+    - usage.samurai_execution_id == samurai_execution_id and usage.target_host == inventory_hostname
+    - binding.organization_id == usage.organization_id and binding.execution_plan_id == usage.execution_plan_id
+    - binding.managed_server_id == usage.managed_server_id and binding.target_host == usage.target_host
+    - binding.candidate_execution_id == usage.candidate_execution_id and binding.collection_run_id == usage.collection_run_id
+    - binding.samurai_execution_id == usage.samurai_execution_id and binding.composition_sha256 is match('^[0-9a-f]{64}$')
+  tags: [inventory_collect, collect, package_usage]
+
+- name: "[inventory_collect] Include RPM Go composition in the candidate facts"
+  ansible.builtin.set_fact:
+    inventory_collect_functional: >-
+      {{ inventory_collect_functional | combine({'rpm_go_composition':
+          (inventory_collect_rpm_go_composition.stdout | from_json)}) }}
+  when: (inventory_collect_rpm_go_composition.rc | default(1)) == 0
+  no_log: true
+  tags: [inventory_collect, collect, package_usage]
