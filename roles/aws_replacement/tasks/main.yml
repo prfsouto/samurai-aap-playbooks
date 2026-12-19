@@ -109,22 +109,32 @@
           - --region
           - "{{ aws_replacement_region }}"
           - --query
-          - "Reservations[].Instances[].{InstanceId:InstanceId,State:State.Name,PrivateIp:PrivateIpAddress,Type:InstanceType}"
+          - "Reservations[].Instances[].{InstanceId:InstanceId,State:State.Name,PrivateIp:PrivateIpAddress,Type:InstanceType,Tags:Tags}"
           - --output
           - json
       register: aws_replacement_source_before_raw
       changed_when: false
       failed_when: false
 
-    - name: "[aws_replacement] Record origin state (before)"
+    - name: "[aws_replacement] Read origin observation (before, same describe)"
       when: not (samurai_engine_callback_auth | default(false) | bool)
       ansible.builtin.set_fact:
-        campaign_source_state_before: >-
+        aws_replacement_source_observed_before: >-
           {{ (aws_replacement_source_before_raw.stdout | default('[]') | from_json | first)
              if (aws_replacement_source_before_raw is defined
                  and aws_replacement_source_before_raw.rc | default(1) == 0
                  and (aws_replacement_source_before_raw.stdout | default('[]') | from_json | length) > 0)
              else {} }}
+
+    # A evidência de preservação continua com o mesmo formato: as tags saem dela
+    # e seguem só para a herança da substituta.
+    - name: "[aws_replacement] Record origin state (before)"
+      when: not (samurai_engine_callback_auth | default(false) | bool)
+      ansible.builtin.set_fact:
+        campaign_source_state_before: >-
+          {{ aws_replacement_source_observed_before | dict2items
+             | rejectattr('key', 'equalto', 'Tags') | items2dict }}
+        aws_replacement_source_tags: "{{ aws_replacement_source_observed_before.Tags | default([]) }}"
 
     # ── Idempotent adoption: an instance of THIS run already exists? ──────
     - name: "[aws_replacement] Find an instance already tagged with this run's identity"
@@ -181,6 +191,49 @@
                     else 'candidate_bootstrap_posix.sh.j2') }}
       no_log: true
 
+    # ── Tags da substituta ────────────────────────────────────────────────
+    # Precedência: 5 tags de governança vencem em colisão; a tag de TTL vem do
+    # registro congelado (sem chamada nova); a origem fornece o resto, sem as
+    # reservadas aws:* e até o limite de tags por instância. Nada aqui chama o
+    # provedor: os dados já vieram do describe-instances acima.
+    - name: "[aws_replacement] Name the governed tag keys"
+      when: aws_replacement_instance_id is not defined
+      ansible.builtin.set_fact:
+        aws_replacement_governed_keys: [Name, SamuraiOrganizationId, SamuraiExecutionId, SamuraiRole, SamuraiManaged]
+        aws_replacement_governed_tags:
+          - {Key: Name, Value: "{{ aws_replacement_hostname | default('samurai-replacement', true) }}"}
+          - {Key: SamuraiOrganizationId, Value: "{{ aws_replacement_organization_id | string }}"}
+          - {Key: SamuraiExecutionId, Value: "{{ samurai_execution_id }}"}
+          - {Key: SamuraiRole, Value: replacement}
+          - {Key: SamuraiManaged, Value: "true"}
+
+    # Teto de 50 vale também para a plataforma: ela cabe no que sobra da governança.
+    - name: "[aws_replacement] Keep the platform tags that governance does not own (within the limit)"
+      when: aws_replacement_instance_id is not defined
+      ansible.builtin.set_fact:
+        aws_replacement_platform_tags: >-
+          {{ ((aws_replacement_extra_tags | default({}, true))
+              | dict2items(key_name='Key', value_name='Value')
+              | rejectattr('Key', 'in', aws_replacement_governed_keys)
+              | sort(attribute='Key') | list)
+             [:([aws_replacement_max_tags | int - aws_replacement_governed_keys | length, 0] | max)] }}
+
+    - name: "[aws_replacement] Inherit the origin tags (no aws:*, no collisions)"
+      when: aws_replacement_instance_id is not defined
+      ansible.builtin.set_fact:
+        aws_replacement_inherited_tags: >-
+          {{ (aws_replacement_source_tags | default([], true))
+             | rejectattr('Key', 'match', '^aws:')
+             | rejectattr('Key', 'in', aws_replacement_governed_keys + (aws_replacement_platform_tags | map(attribute='Key') | list))
+             | sort(attribute='Key') | list }}
+
+    - name: "[aws_replacement] Build the substitute tag specification within the tag limit"
+      when: aws_replacement_instance_id is not defined
+      ansible.builtin.set_fact:
+        aws_replacement_tag_specifications:
+          - ResourceType: instance
+            Tags: "{{ aws_replacement_governed_tags + aws_replacement_platform_tags + aws_replacement_inherited_tags[:([aws_replacement_max_tags | int - aws_replacement_governed_tags | length - aws_replacement_platform_tags | length, 0] | max)] }}"
+
     # ── Create the NEW instance (only when none exists for this run) ──────
     - name: "[aws_replacement] Run the substitute instance from the approved image"
       when: aws_replacement_instance_id is not defined
@@ -192,11 +245,7 @@
               '--instance-type', aws_replacement_instance_type,
               '--count', '1',
               '--region', aws_replacement_region,
-              '--tag-specifications',
-              'ResourceType=instance,Tags=[{Key=Name,Value=' ~ (aws_replacement_hostname | default('samurai-replacement', true)) ~
-              '},{Key=SamuraiOrganizationId,Value=' ~ (aws_replacement_organization_id | string) ~
-              '},{Key=SamuraiExecutionId,Value=' ~ samurai_execution_id ~
-              '},{Key=SamuraiRole,Value=replacement},{Key=SamuraiManaged,Value=true}]',
+              '--tag-specifications', (aws_replacement_tag_specifications | to_json),
               '--query', 'Instances[0].InstanceId', '--output', 'text']
              + (['--subnet-id', aws_replacement_subnet_id] if (aws_replacement_subnet_id | length > 0) else [])
              + (['--security-group-ids'] + aws_replacement_security_group_ids if (aws_replacement_security_group_ids | length > 0) else [])

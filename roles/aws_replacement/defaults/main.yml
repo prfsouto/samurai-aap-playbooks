@@ -31,6 +31,10 @@ aws_replacement_security_group_id: "{{ aws_replacement.security_group_id | defau
 aws_replacement_security_group_ids: "{{ aws_replacement.security_group_ids | default([aws_replacement_security_group_id] if (aws_replacement_security_group_id | length > 0) else []) }}"
 aws_replacement_associate_public_ip: "{{ aws_replacement.public_ip | default(aws_replacement.associate_public_ip | default(false)) | bool }}"
 aws_replacement_extra_tags: "{{ aws_replacement.tags | default({}) }}"
+# Limite de tags por instância da AWS (inclui as de governança). Fixo: não é
+# configuração de ambiente.
+aws_replacement_max_tags: 50
+aws_replacement_source_tags: []
 
 # Read-only reference to the ORIGIN instance — used exclusively for the two
 # DescribeInstances preservation reads. Never passed to any mutating call.
