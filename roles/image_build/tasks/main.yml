@@ -1020,21 +1020,42 @@
           {{ image_build_effective_sbom_scan_target }}. Every component must be
           a plausible package with a usable identity.
 
+    # Uma passada por filtro, sem uma task por componente (o loop anterior custava
+    # uma execução de task por pacote e levava o worker a 99% de CPU).
+    # O componente ofensor sai do mesmo critério, só para a mensagem de falha.
+    - name: "[image_build] Locate the first SBOM component without identity"
+      ansible.builtin.set_fact:
+        image_build_sbom_named_ok: >-
+          {{ image_build_sbom_package_components | selectattr('name', 'defined')
+             | selectattr('name', 'string') | selectattr('name', 'match', '\s*\S') | list }}
+        image_build_sbom_versioned_ok: >-
+          {{ image_build_sbom_package_components | rejectattr('type', 'equalto', 'operating-system')
+             | selectattr('version', 'defined') | selectattr('version', 'string')
+             | selectattr('version', 'match', '\s*\S') | list }}
+
+    - name: "[image_build] Keep the first offending SBOM component for the failure message"
+      ansible.builtin.set_fact:
+        image_build_sbom_first_invalid_component: >-
+          {{ ((image_build_sbom_package_components | reject('in', image_build_sbom_named_ok) | list)
+              + (image_build_sbom_package_components | rejectattr('type', 'equalto', 'operating-system')
+                 | reject('in', image_build_sbom_versioned_ok) | list)) | first | default({}, true) }}
+
     - name: "[image_build] Validate SBOM component identity"
       ansible.builtin.assert:
         that:
-          - item is mapping
-          - item.type is string and item.type in ['library', 'application', 'framework', 'operating-system']
-          - item.name is string and (item.name | trim | length > 0)
           - >-
-            (item.type == 'operating-system')
-            or (item.version is string and (item.version | trim | length > 0))
+            (image_build_sbom_package_components | selectattr('name', 'defined')
+             | selectattr('name', 'string') | map(attribute='name') | map('trim')
+             | reject('equalto', '') | list | length)
+            == (image_build_sbom_package_components | length)
+          - >-
+            (image_build_sbom_package_components | rejectattr('type', 'equalto', 'operating-system')
+             | selectattr('version', 'defined') | selectattr('version', 'string')
+             | map(attribute='version') | map('trim') | reject('equalto', '') | list | length)
+            == (image_build_sbom_package_components | rejectattr('type', 'equalto', 'operating-system') | list | length)
         fail_msg: >-
           Syft produced a package component without a usable name/version:
-          {{ item | to_json }}. The SBOM is not valid evidence.
-      loop: "{{ image_build_sbom_package_components }}"
-      loop_control:
-        label: "{{ item.name | default('unnamed') }}"
+          {{ image_build_sbom_first_invalid_component | to_json }}. The SBOM is not valid evidence.
   tags: [image_build, sbom]
 
 # ─────────────────────────────────────────────────────────────────────────────
