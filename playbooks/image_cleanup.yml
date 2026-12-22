@@ -1,0 +1,24 @@
+---
+# Launched only by the remediation-engine, for an approved Execution Center job (ADR-0017).
+- name: "SamurAI :: remove one unused image from the cloud account"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: "[image_cleanup] Remove the approved image and its exclusive snapshots"
+      samurai_aws_image_cleanup:
+        manifest: "{{ samurai_image_cleanup_manifest }}"
+        manifest_digest: "{{ samurai_image_cleanup_digest }}"
+      register: image_cleanup_result
+
+    - name: "[image_cleanup] Publish the outcome of each resource"
+      ansible.builtin.set_stats:
+        data:
+          image_cleanup: "{{ image_cleanup_result.image_cleanup }}"
+        aggregate: false
+
+    - name: "[image_cleanup] Fail while a resource is still pending"
+      ansible.builtin.assert:
+        that: image_cleanup_result.image_cleanup.ready
+        fail_msg: "At least one approved resource was not removed. The published outcome names it."
+        quiet: true
