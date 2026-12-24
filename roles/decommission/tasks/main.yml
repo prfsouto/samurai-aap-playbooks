@@ -41,6 +41,15 @@
       - organization_id | int > 0
     quiet: true
 
+# Rollback com B fora do ar: só para B ou solta os discos dela. Termina aqui, antes de tudo que retira um servidor.
+- name: "[decommission] Ask AWS to stop the new server of a rollback"
+  when: action | default('') == 'candidate_stop'
+  ansible.builtin.include_tasks: candidate_stop.yml
+
+- name: "[decommission] End the candidate stop before any retirement step"
+  when: action | default('') == 'candidate_stop'
+  ansible.builtin.meta: end_play
+
 - name: "[decommission] Select the target provider"
   ansible.builtin.include_tasks: "{{ cleanup_tasks[samurai_cleanup_cloud_context.provider] }}"
   vars:
