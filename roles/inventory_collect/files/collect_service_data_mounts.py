@@ -1,10 +1,10 @@
 """Measure, per running systemd unit, which data mount points it holds open for writing.
 
-Read-only: reads /proc metadata (cgroup, fd links, fdinfo flags, maps), the mount table and
-the TriggeredBy property of units that write data. It never opens file contents. Without root,
-on a stat failure, or when the measurement exceeds its budget, the fact is reported as
-unavailable (with the path when there is one), never as an empty success. A process that cannot be
-read leaves its own unit unavailable; a process that ended meanwhile is skipped.
+Read-only: reads /proc metadata (cgroup, fd links, fdinfo flags, maps), the mount tables of the
+host and of each process, and the TriggeredBy property of units that write data. It never opens
+file contents. Without root, on a stat failure, or when the measurement exceeds its budget, the
+fact is reported as unavailable (with the path when there is one), never as an empty success. A
+process that cannot be read leaves its own unit unavailable; a process that ended meanwhile is skipped.
 """
 import json
 import os
@@ -24,6 +24,8 @@ SYSFS_BLOCK = "/sys/dev/block"
 #: O processo terminou, ou o descritor fechou, entre a listagem e a leitura: esperado, não é falha.
 GONE = (FileNotFoundError, ProcessLookupError)
 PROCESS_UNREADABLE = "process_unreadable"
+#: O volume só existe no namespace da unidade: a troca copia os volumes do host e não teria o que copiar.
+NOT_MOUNTED_ON_HOST = "not_mounted_on_host"
 UNIT = re.compile(r"/([^/]+\.service)")
 OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
 
@@ -34,7 +36,7 @@ def decode_mount_field(value):
 
 
 def parse_mountinfo(mountinfo_text):
-    """(mount point, major:minor, fstype) for each mount, in table order."""
+    """(mount point, major:minor, fstype, folder of the filesystem it shows) for each mount, in table order."""
     rows = []
     for line in mountinfo_text.splitlines():
         if " - " not in line:
@@ -44,7 +46,7 @@ def parse_mountinfo(mountinfo_text):
         tail_fields = tail.split()
         if len(fields) < 5 or not tail_fields:
             continue
-        rows.append((decode_mount_field(fields[4]), fields[2], tail_fields[0]))
+        rows.append((decode_mount_field(fields[4]), fields[2], tail_fields[0], decode_mount_field(fields[3])))
     return rows
 
 
@@ -55,38 +57,66 @@ def physical_disks(device, sysfs=SYSFS_BLOCK):
         names = os.listdir(slaves) if os.path.isdir(slaves) else []
         if names:
             return set().union(*(below(os.path.realpath(os.path.join(slaves, name))) for name in names))
-        return {os.path.dirname(node) if os.path.exists(os.path.join(node, "partition")) else node}
+        return below(os.path.dirname(node)) if os.path.exists(os.path.join(node, "partition")) else {node}
     return below(os.path.realpath(os.path.join(sysfs, device)))
 
 
-def data_mount_points(mountinfo_text, stat_dev, disks_of=physical_disks):
-    """(every mount point, data mount points, the system device)
+def data_volume_test(rows, stat_dev, disks_of=physical_disks):
+    """(the system device, a test of any mount row): is it a real filesystem on a disk other than the ones behind "/"?
 
-    A data mount is a real filesystem on a disk other than the ones behind "/". A bind mount of the
-    system device and a /var or /home volume carved from the system disk stay on the system side.
+    A bind mount of the system device and a /var or /home volume carved from the system disk stay on the system side.
     """
-    rows = parse_mountinfo(mountinfo_text)
-    system = next((device for point, device, _ in rows if point == "/"), None)
-    system_disks = disks_of(system) if system else set()
-    mounts = [point for point, _, _ in rows]
-    data = set()
-    for point, device, fstype in rows:
-        if point == "/" or fstype in PSEUDO_FILESYSTEMS or device == system or disks_of(device) & system_disks:
-            continue
+    system = next((device for point, device, _, _ in rows if point == "/"), None)
+    system_disks, known = disks_of(system) if system else set(), {}
+
+    def holds_data(row):
+        _, device, fstype, _ = row
+        if fstype in PSEUDO_FILESYSTEMS or device == system:
+            return False
+        if device not in known:
+            known[device] = not disks_of(device) & system_disks
+        return known[device]
+    for row in filter(holds_data, rows):
         # Major 0 não é disco (NFS, CIFS, FUSE): tocar num servidor de arquivos preso seguraria a coleta no host.
-        if not device.startswith("0:"):
-            stat_dev(point)
-        data.add(point)
-    return mounts, data, system
+        if not row[1].startswith("0:"):
+            stat_dev(row[0])
+    return system, holds_data
 
 
-def owning_mount(path, mounts):
-    """Longest mount point that contains the path, so nested mounts win over their parents."""
-    best = ""
-    for point in mounts:
-        if (path == point or path.startswith(point.rstrip("/") + "/")) and len(point) > len(best):
-            best = point
-    return best
+def below(path, folder):
+    """The rest of the path below the folder, or None when it is elsewhere."""
+    prefix = folder.rstrip("/")
+    return path[len(prefix):] if (path + "/").startswith(prefix + "/") else None
+
+
+def owning_mount(path, rows):
+    """The mount that holds the path: the deepest point, and the last one when a mount covers another."""
+    holders = [row for row in rows if below(path, row[0]) is not None]
+    return max(reversed(holders), key=lambda row: len(row[0])) if holders else None
+
+
+def own_mounts(process, host, tables):
+    """The mount table of a process that does not share the one of the host (PrivateTmp=, BindPaths=), or None."""
+    namespace = os.readlink(os.path.join(process, "ns", "mnt"))
+    if namespace == host:
+        return None
+    if namespace not in tables:
+        with open(os.path.join(process, "mountinfo"), encoding="utf-8", errors="surrogateescape") as handle:
+            tables[namespace] = parse_mountinfo(handle.read())
+    return tables[namespace]
+
+
+def point_on_host(path, seen, rows):
+    """Mount point, on the host, of a path as its process sees it; None when the host does not have that volume.
+
+    The kernel shows the path of the unit's own namespace, where BindPaths= gives the same volume another place.
+    """
+    point, device, _, folder = seen
+    if any((row[0], row[1], row[3]) == (point, device, folder) for row in rows):
+        return point
+    inside = folder.rstrip("/") + below(path, point)
+    same = [row for row in rows if row[1] == device and below(inside, row[3]) is not None]
+    return max(same, key=lambda row: len(row[3]))[0] if same else None
 
 
 def read_triggered_by(unit):
@@ -141,14 +171,18 @@ def collect(proc_root="/proc", mountinfo_text=None, geteuid=os.geteuid,
                 mountinfo_text = handle.read()
         except OSError:
             return {"status": "unavailable", "reason": "mountinfo_unreadable"}
+    rows = parse_mountinfo(mountinfo_text)
     try:
-        _, data, system = data_mount_points(mountinfo_text, stat_dev, disks_of)
+        system, holds_data = data_volume_test(rows, stat_dev, disks_of)
     except OSError as exc:
         return {"status": "unavailable", "reason": "stat_failed", "path": str(exc.filename or "")}
-    mounts = [point for point, _, _ in parse_mountinfo(mountinfo_text)]
     if system is None:
         return {"status": "unavailable", "reason": "system_mount_missing"}
-    units, unread = {}, {}
+    try:
+        host = os.readlink(os.path.join(proc_root, "self", "ns", "mnt"))
+    except OSError:
+        host = None  # sem saber o do host, todo processo é lido pela própria tabela, que dá o mesmo resultado
+    units, unread, tables = {}, {}, {}
     for pid in filter(str.isdigit, os.listdir(proc_root)):
         if clock() - started > budget:
             return {"status": "unavailable", "reason": "budget_exceeded"}
@@ -165,14 +199,22 @@ def collect(proc_root="/proc", mountinfo_text=None, geteuid=os.geteuid,
             continue
         try:
             writers = written_paths(process)
+            table = own_mounts(process, host, tables) if writers else None
+        except GONE:
+            continue
         except OSError:
             # O link de um descritor também responde EACCES se o processo termina naquele instante.
             if os.path.isdir(process):
                 unread[found[-1]] = PROCESS_UNREADABLE
             continue
         for path in writers:
-            point = owning_mount(path, mounts)
-            if point in data:
+            mount = owning_mount(path, table or rows)
+            if mount is None or not holds_data(mount):
+                continue
+            point = point_on_host(path, mount, rows) if table else mount[0]
+            if point is None:
+                unread[found[-1]] = NOT_MOUNTED_ON_HOST
+            else:
                 units.setdefault(found[-1], set()).add(point)
     units = {unit: points for unit, points in units.items() if unit not in unread}
     partial = {"units_unavailable": unread} if unread else {}
