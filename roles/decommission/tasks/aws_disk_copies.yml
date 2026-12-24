@@ -1,0 +1,38 @@
+---
+# candidate_removal (servidor novo) e source_removal (origem). Cada job dá um passo: copia os discos ou, com todas as cópias
+# completas, apaga. Quem espera a AWS copiar é o motor, que lança a mesma ação de novo quando a última cópia termina.
+- name: "[decommission] Copy every disk, then remove the server"
+  block:
+    - name: "[decommission] Copy the disks, or remove the server when every copy is complete"
+      samurai_aws_disk_copies:
+        region: "{{ region }}"
+        account_id: "{{ samurai_cleanup_cloud_context.account_id }}"
+        instance_id: "{{ old_server.instance_id }}"
+        organization_id: "{{ organization_id }}"
+        execution_id: "{{ samurai_campaign_execution_id }}"
+        side: "{{ 'source' if action == 'source_removal' else 'target' }}"
+        creation_id: "{{ (samurai_cleanup_cloud_context.manifest | default({}, true)).creation_id | default('') }}"
+        disks: "{{ samurai_disk_copies | default([]) }}"
+      register: disk_copies
+
+    - name: "[decommission] Publish the disk copies"
+      ansible.builtin.set_stats:
+        data:
+          cloud_cleanup: "{{ disk_copies.cloud_cleanup }}"
+        aggregate: false
+        per_host: false
+  rescue:
+    - name: "[decommission] Publish what stopped the removal"
+      ansible.builtin.set_stats:
+        data:
+          cloud_cleanup_refusal: "{{ ansible_failed_result.msg | default('Server removal failed', true) | string | truncate(400, True, '') }}"
+        aggregate: false
+        per_host: false
+
+    - name: "[decommission] Keep the removal failed with that reason"
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg | default('Server removal failed', true) }}"
+
+- name: "[decommission] End here while AWS copies the disks"
+  ansible.builtin.meta: end_play
+  when: not disk_copies.cloud_cleanup.ready

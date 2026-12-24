@@ -45,7 +45,7 @@
   ansible.builtin.include_tasks: "{{ cleanup_tasks[samurai_cleanup_cloud_context.provider] }}"
   vars:
     cleanup_tasks:
-      aws: aws.yml
+      aws: "{{ 'aws_disk_copies.yml' if action | default('') in ['candidate_removal', 'source_removal'] else 'aws.yml' }}"
       azure: azure.yml
 
 - name: "[decommission] Remove old host from AAP inventory"
