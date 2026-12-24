@@ -93,7 +93,7 @@
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_precopy.yml"
   when:
     - not (samurai_candidate_windows | default(false) | bool)
-    - data_sync_item.filesystem_lvm is mapping
+    - (data_sync_item.filesystem_lvm | default(none)) is mapping
   tags: [data_sync, guard]
 
 - name: "[data_sync] Prepare the Linux destination for final delta"
