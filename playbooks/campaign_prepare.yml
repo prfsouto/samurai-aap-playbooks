@@ -191,6 +191,13 @@
               delegate_to: localhost
           when: samurai_file_tree is defined
 
+        - name: "Read the approved configuration files before opening final delta"
+          ansible.builtin.include_tasks:
+            file: tasks/campaign_configuration_read.yml
+            apply:
+              delegate_to: localhost
+          when: not (samurai_candidate_windows | bool)
+
         - name: "Open and perform final delta"
           when: data_sync_destination_intents | default([]) | length > 0
           block:
@@ -232,6 +239,12 @@
         - name: "Publish the static document after data volumes are mounted"
           ansible.builtin.include_tasks: tasks/campaign_file_tree_apply.yml
           when: samurai_file_tree is defined
+
+        - name: "Apply the approved configuration files after data volumes are mounted"
+          ansible.builtin.include_tasks: tasks/campaign_configuration_apply.yml
+          when:
+            - not (samurai_candidate_windows | bool)
+            - (campaign_configuration_record | default({})).files | default([]) | length > 0
 
         - name: "Record preparation completion without authorizing cutover"
           ansible.builtin.set_fact:
