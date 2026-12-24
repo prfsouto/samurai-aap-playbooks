@@ -10,6 +10,8 @@
              if campaign_file_tree_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'local_accounts_receipt': campaign_local_accounts_receipt}
              if campaign_local_accounts_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
+             {'configuration_receipt': campaign_configuration_receipt}
+             if campaign_configuration_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'data_sync_residues': campaign_data_sync_residues,
               'data_sync_used_cloud_source': campaign_data_sync_used_cloud_source}
              if campaign_data_sync_residues is defined else {}) | combine(

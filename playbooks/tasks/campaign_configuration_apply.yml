@@ -1,0 +1,256 @@
+---
+# Aplicado depois do delta final e da montagem dos volumes, no mesmo ponto do FileTree. Um httpd que serve /srv/app
+# seguraria o volume se subisse antes; por isso a escrita espera o desmonte do delta final. O conteúdo fica só
+# na memória desta tarefa e nunca vai para log, banco, artefato ou evento.
+- name: Require the reviewed configuration record and the reserved candidate
+  ansible.builtin.assert:
+    that:
+      - not (samurai_candidate_windows | bool)
+      - ansible_connection == 'ssh'
+      - inventory_hostname == replacement.hostname
+      - ansible_host == data_continuity_candidate_address
+      - replacement.instance_id != samurai_source_instance_id
+      - campaign_configuration_record.schema == 'samurai.configuration_files/v1'
+      - campaign_configuration_record.organization_id | string == organization_id | string
+      - campaign_configuration_record.execution_id == samurai_execution_id
+      - campaign_configuration_record.files | length > 0
+      - campaign_configuration_record.files | length <= 256
+      - campaign_configuration_record.files | map(attribute='unit') | unique | difference(['httpd.service', 'nginx.service']) | length == 0
+      - campaign_configuration_record.active_units | difference(['httpd.service', 'nginx.service']) | length == 0
+    quiet: true
+  no_log: true
+
+- name: Reserve a private directory for the candidate's previous files
+  ansible.builtin.tempfile:
+    state: directory
+    path: /var/lib
+    prefix: samurai-configuration-
+  become: true
+  register: campaign_configuration_dir
+  no_log: true
+
+- name: Apply the approved configuration files to the candidate
+  block:
+    # As contas locais de A (dono e grupo dos arquivos) são aplicadas antes do bootstrap, só em candidatas AWS.
+    # Sem o dono ou o grupo em B, a escrita não tem como ser fiel: recusa antes de qualquer mudança.
+    - name: Read the candidate account databases before writing any file
+      ansible.builtin.getent:
+        database: "{{ item }}"
+      loop: [passwd, group]
+      no_log: true
+
+    - name: Require the owner and group of each approved file to exist on the candidate before any change
+      ansible.builtin.assert:
+        that:
+          - item.owner in ansible_facts.getent_passwd
+          - item.group in ansible_facts.getent_group
+        fail_msg: "Configuration owner or group is missing on the candidate for {{ item.path }}; the candidate keeps its previous configuration"
+        quiet: true
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      no_log: true
+
+    - name: Observe the candidate files before any change
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      register: campaign_configuration_prior
+      no_log: true
+
+    - name: Keep a private copy of each candidate file that already exists
+      ansible.builtin.copy:
+        src: "{{ item.item.path }}"
+        dest: "{{ campaign_configuration_dir.path }}/{{ item.item.path | hash('sha256') }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ campaign_configuration_prior.results | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item.unit }}"
+      become: true
+      no_log: true
+
+    - name: Write each approved file with the owner, group and mode the source had
+      ansible.builtin.copy:
+        dest: "{{ item.path }}"
+        content: "{{ item.content_b64 | b64decode }}"
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ '%04o' | format(item.mode) }}"
+        backup: false
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      register: campaign_configuration_written
+      become: true
+      no_log: true
+
+    - name: Restore the SELinux labels of the written files
+      ansible.builtin.command:
+        argv: [restorecon, -F, "{{ item.path }}"]
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      changed_when: false
+      become: true
+      no_log: true
+
+    - name: Check the syntax of each configured unit with its own binary
+      ansible.builtin.command:
+        argv: "{{ ['httpd', '-t'] if item == 'httpd.service' else ['nginx', '-t'] }}"
+      loop: "{{ campaign_configuration_record.files | map(attribute='unit') | unique | list }}"
+      register: campaign_configuration_syntax
+      changed_when: false
+      failed_when: false
+      become: true
+      no_log: true
+
+    # O motivo aqui é só o nome da unidade: a saída do binário (que pode citar linhas) não sai do no_log.
+    - name: Require a clean syntax check of every unit before the service restarts
+      ansible.builtin.assert:
+        that:
+          - campaign_configuration_syntax.results | selectattr('rc', 'ne', 0) | list | length == 0
+        fail_msg: >-
+          Configuration syntax check failed for
+          {{ campaign_configuration_syntax.results | selectattr('rc', 'ne', 0) | map(attribute='item') | join(', ') }};
+          the candidate keeps its previous configuration
+        quiet: true
+
+    # Reinicia só as unidades de arquivo que estavam ativas em A, e só quando algum arquivo mudou.
+    # failed_when: false: a falha de subida aparece na checagem abaixo, com o nome da unidade.
+    - name: Restart each configured unit that was active in the source so it serves the approved files
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ campaign_configuration_record.files | map(attribute='unit') | unique | intersect(campaign_configuration_record.active_units) | list }}"
+      when: campaign_configuration_written.results | selectattr('changed') | list | length > 0
+      failed_when: false
+      become: true
+      no_log: true
+
+    # Toda unidade que estava ativa em A precisa estar ativa em B depois da mudança. Parada nunca gera recibo.
+    - name: Check the state of every unit that was active in the source
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ item }}"]
+      loop: "{{ campaign_configuration_record.active_units }}"
+      register: campaign_configuration_active
+      changed_when: false
+      failed_when: false
+      become: true
+      no_log: true
+
+    - name: Require every unit that was active in the source to be active on the candidate after the change
+      ansible.builtin.assert:
+        that:
+          - campaign_configuration_active.results | selectattr('rc', 'ne', 0) | list | length == 0
+        fail_msg: >-
+          Unit {{ campaign_configuration_active.results | selectattr('rc', 'ne', 0) | map(attribute='item') | join(', ') }}
+          is not active on the candidate after the configuration change; the previous configuration is restored
+        quiet: true
+
+    - name: Read back the bytes and metadata of each written file
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      register: campaign_configuration_reread
+      no_log: true
+
+    - name: Read back the SELinux label of each written file
+      ansible.builtin.command:
+        argv: [stat, -c, '%C', "{{ item.path }}"]
+      loop: "{{ campaign_configuration_record.files }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      register: campaign_configuration_selinux
+      changed_when: false
+      # Sem contexto SELinux, stat sai com erro e imprime "?": o filtro lê isso como ausência, igual à leitura de A.
+      failed_when: false
+      become: true
+      no_log: true
+
+    # O mesmo leitor que a N5 usa em A: a configuração efetiva de B tem de bater com a medida em A.
+    - name: Observe the effective configuration of the candidate with the reader the N5 uses
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts.python.executable | default('/usr/bin/python3') }}"
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/collect_rhel_http_function.py') }}"
+          - ""
+      register: campaign_configuration_observed
+      changed_when: false
+      become: true
+      no_log: true
+
+    - name: Retain the verification receipt without any content
+      ansible.builtin.set_fact:
+        campaign_configuration_receipt: >-
+          {{ campaign_configuration_record
+             | samurai_configuration_receipt(campaign_configuration_reread.results,
+                                             campaign_configuration_selinux.results,
+                                             campaign_configuration_observed.stdout | from_json,
+                                             organization_id | int, samurai_execution_id,
+                                             replacement.instance_id,
+                                             campaign_configuration_active.results) }}
+      no_log: true
+  rescue:
+    - name: Return each candidate file to its previous bytes, or remove the file the change created
+      ansible.builtin.copy:
+        src: "{{ campaign_configuration_dir.path }}/{{ item.item.path | hash('sha256') }}"
+        dest: "{{ item.item.path }}"
+        remote_src: true
+        owner: "{{ item.stat.pw_name }}"
+        group: "{{ item.stat.gr_name }}"
+        mode: "{{ item.stat.mode }}"
+      loop: "{{ (campaign_configuration_prior.results | default([])) | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item.unit }}"
+      become: true
+      no_log: true
+
+    - name: Remove the files the failed change created
+      ansible.builtin.file:
+        path: "{{ item.item.path }}"
+        state: absent
+      loop: "{{ (campaign_configuration_prior.results | default([])) | rejectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item.unit }}"
+      become: true
+      no_log: true
+
+    # Só quando a escrita chegou a acontecer: antes disso o serviço nunca leu a configuração que falhou.
+    - name: Restart the units that were active in the source on their previous configuration
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ campaign_configuration_record.files | map(attribute='unit') | unique | intersect(campaign_configuration_record.active_units) | list }}"
+      when: campaign_configuration_written is defined
+      become: true
+      ignore_errors: true
+      no_log: true
+
+    - name: Stop the candidate with the reason; no file content is reported
+      ansible.builtin.fail:
+        msg: >-
+          Configuration apply stopped for the candidate; its previous configuration was restored.
+          Next action: check the unit syntax and the service start on the candidate, then run the campaign again.
+  always:
+    - name: Discard the private copies and the configuration record
+      ansible.builtin.file:
+        path: "{{ campaign_configuration_dir.path }}"
+        state: absent
+      become: true
+      when: campaign_configuration_dir.path is defined
+      no_log: true
+
+    - name: Discard the configuration bytes kept in memory
+      ansible.builtin.set_fact:
+        campaign_configuration_record: {}
+      no_log: true
