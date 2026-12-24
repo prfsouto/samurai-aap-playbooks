@@ -198,9 +198,35 @@ def listening_socket(ports, main_pid):
     return None
 
 
-def _probe_postgresql(ports, socket=None):
-    where = [] if socket is None else ['-h', os.path.dirname(socket), '-p', socket.rsplit('.', 1)[-1]]
-    base = ['runuser', '-u', 'postgres', '--', 'psql', *where, '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c']
+def _without_server_name(values, hostname):
+    """Sem nome no arquivo, o binlog leva o nome do servidor, que muda no novo: compara a regra, não o nome."""
+    folder, name = os.path.split(values.get('log_bin', ''))
+    own = re.sub(r'^' + re.escape(hostname) + r'(?=\W|$)', '<server name>', name)
+    return dict(values, log_bin=os.path.join(folder, own)) if own != name else values
+
+
+def compare_settings(source, target):
+    """Onde o banco guarda o estado em B contra o que foi medido em A. É o que os arquivos de A decidem."""
+    if not source:
+        return {'status': 'not measured', 'reason': 'the source inventory did not measure where this database keeps its state'}
+    if not target.get('values'):
+        return {'status': 'not measured', 'reason': 'the new server did not show where this database keeps its state'}
+    before = _without_server_name(source['values'], source['hostname'])
+    after = _without_server_name(target['values'], target['hostname'])
+    compared = sorted(set(before) & set(after), key=lambda name: (name not in ('datadir', 'data_directory'), name))
+    for name in compared:
+        if before[name] != after[name]:
+            return {'status': 'failed', 'reason': f'{name} is {after[name]} on the new server and was {before[name]} on '
+                                                  'the source; the database did not start with the source configuration'}
+    if not compared:
+        return {'status': 'not measured', 'reason': 'the two servers did not measure the same places of this database'}
+    return {'status': 'verified', 'compared': compared}
+
+
+def _probe_postgresql(ports, access=None):
+    where = ['-h', access['host'], '-p', access['port'], '-d', 'postgres'] if access else []
+    base = ['runuser', '-u', (access or {}).get('user', 'postgres'), '--', 'psql', *where, '-X', '-A', '-t',
+            '-v', 'ON_ERROR_STOP=1', '-c']
     rc, out, err = ports.run(base + [PG_STATE_SQL])
     if rc:
         return _failure(err, 'the state query failed')
@@ -213,8 +239,8 @@ def _probe_postgresql(ports, socket=None):
             'trace': 'WAL and temporary table catalog'}
 
 
-def _probe_mariadb(ports, socket=None):
-    options = ['--protocol=socket', *([f'--socket={socket}'] if socket else []), '-N', '-B', '-e']
+def _probe_mariadb(ports, access=None):
+    options = ['--protocol=socket', *([f"--socket={access['socket']}"] if access else []), '-N', '-B', '-e']
     client = ['mariadb']
     rc, out, err = ports.run(client + options + [MARIA_STATE_SQL])
     if rc == 127:
@@ -241,21 +267,30 @@ def _probe_generic(unit, ports):
     return {'status': 'verified', 'settled_seconds': SETTLE_SECONDS}
 
 
-def _probe_database(entry, ports, main_pid):
+def _probe_database(entry, ports, main_pid, access=None):
+    """``access`` é como o coletor chegou a este banco no servidor novo; sem ele, o socket sai do processo da unidade."""
     probe = {'postgresql': _probe_postgresql, 'mariadb': _probe_mariadb}[entry['engine']]
-    if entry['unit'] in DEFAULT_SOCKET_UNITS:
-        return probe(ports)
-    socket = listening_socket(ports, main_pid)
-    if socket is None:
-        return {'status': 'unmeasured', 'reason': 'the local socket of this unit was not found'}
-    return probe(ports, socket)
+    if access is None and entry['unit'] not in DEFAULT_SOCKET_UNITS:
+        socket = listening_socket(ports, main_pid)
+        if socket is None:
+            return {'status': 'unmeasured', 'reason': 'the local socket of this unit was not found'}
+        access = {'socket': socket, 'host': os.path.dirname(socket), 'port': socket.rsplit('.', 1)[-1]}
+    return probe(ports, access)
 
 
-def prove_units(units, ports):
+def prove_units(units, ports, source_settings=None, target_units=None):
+    """``source_settings`` é o que A usava, por unidade; ``target_units`` é a medida de B, pelo mesmo coletor.
+
+    Sem medida de A para a unidade, a prova é a de antes; o resultado só diz que a configuração não foi comparada.
+    """
     rows = []
     for entry in units:
         unit = entry['unit']
         state = unit_properties(ports, unit)
+        source = (source_settings or {}).get(unit)
+        target = (((target_units or {}).get(unit) or {}).get('settings') or {}) if source else {}
+        placement = (compare_settings(source, target)
+                     if source_settings is not None and entry['engine'] != 'generic' else None)
         volumes = []
         for mount in entry['mount_points']:
             if ports.mount_state(mount) != 'writable':
@@ -269,10 +304,15 @@ def prove_units(units, ports):
             volumes.append({'mount': mount, 'status': 'verified'})
         if state['active'] != 'active':
             proof = {'status': 'failed', 'reason': 'the unit is not active'}
+        elif placement and placement['status'] == 'failed':
+            # Antes da gravação de prova: banco no lugar errado não recebe nem a transação de teste.
+            proof = {'status': 'failed', 'reason': placement['reason']}
         elif entry['engine'] == 'generic':
             proof = _probe_generic(unit, ports)
         else:
-            proof = _probe_database(entry, ports, state['main_pid'])
+            proof = _probe_database(entry, ports, state['main_pid'], target.get('access'))
+        if source and placement and placement['status'] == 'not measured' and proof['status'] == 'verified':
+            proof = {'status': 'unmeasured', 'reason': placement['reason']}
         # Volume sem escrita é falha mesmo quando o banco não pôde ser consultado.
         if any(v['status'] != 'verified' for v in volumes) and proof['status'] != 'failed':
             proof = {'status': 'failed', 'reason': 'the data volume is not writable'}
@@ -280,11 +320,13 @@ def prove_units(units, ports):
         if proof['status'] in ('verified', 'unmeasured') and entry['enablement'] == 'enabled':
             # Depois da prova: a origem tinha a unidade habilitada, então ela volta habilitada em B (reboot).
             rc, _, _ = ports.run(['systemctl', 'enable', unit])
-            enabled = rc == 0
+            # O modelo mariadb@ do RHEL 9 declara um apelido que a instância não pode ter: o enable habilita e sai com 1.
+            enabled = rc == 0 or ports.run(['systemctl', 'is-enabled', unit])[1].strip() == 'enabled'
             if not enabled:
                 proof = {'status': 'failed', 'reason': 'the unit could not be enabled for the next boot'}
         rows.append(_row(entry, active_state=state['active'], volumes=volumes, database=proof,
-                         enablement=entry['enablement'], enabled=enabled))
+                         enablement=entry['enablement'], enabled=enabled,
+                         **({'configuration': placement} if placement else {})))
     statuses = {row['database']['status'] for row in rows}
     if 'failed' in statuses:
         state_name = 'UNITS_FAILED'

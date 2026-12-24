@@ -2,6 +2,8 @@
 # Aplicado depois do delta final e da montagem dos volumes, no mesmo ponto do FileTree. Um httpd que serve /srv/app
 # seguraria o volume se subisse antes; por isso a escrita espera o desmonte do delta final. O conteúdo fica só
 # na memória desta tarefa e nunca vai para log, banco, artefato ou evento.
+# O banco está mascarado em B até a confirmação da troca: aqui ele só recebe os arquivos, sem teste, sem reinício e
+# sem precisar estar ativo.
 - name: Require the reviewed configuration record and the reserved candidate
   ansible.builtin.assert:
     that:
@@ -15,10 +17,20 @@
       - campaign_configuration_record.execution_id == samurai_execution_id
       - campaign_configuration_record.files | length > 0
       - campaign_configuration_record.files | length <= 256
-      - campaign_configuration_record.files | map(attribute='unit') | unique | difference(['httpd.service', 'nginx.service']) | length == 0
       - campaign_configuration_record.active_units | difference(['httpd.service', 'nginx.service']) | length == 0
     quiet: true
   no_log: true
+
+- name: Separate the units that restart here from the data units that stay stopped
+  ansible.builtin.set_fact:
+    campaign_configuration_plan: "{{ campaign_configuration_record | samurai_configuration_plan }}"
+  no_log: true
+
+- name: Require every data unit file inside the folders that travel
+  ansible.builtin.assert:
+    that: campaign_configuration_plan.outside | length == 0
+    fail_msg: "Configuration outside the folders of its unit: {{ campaign_configuration_plan.outside | join(', ') }}"
+    quiet: true
 
 - name: Reserve a private directory for the candidate's previous files
   ansible.builtin.tempfile:
@@ -31,6 +43,27 @@
 
 - name: Apply the approved configuration files to the candidate
   block:
+    # O banco lê o arquivo quando o processo nasce: já no ar em B, ele seguiria com o padrão do pacote.
+    - name: Check that no data unit is running on the candidate yet
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ item }}"]
+      loop: "{{ campaign_configuration_plan.data_units }}"
+      register: campaign_configuration_data_state
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Require every data unit to be stopped before its configuration is written
+      ansible.builtin.assert:
+        that:
+          - campaign_configuration_data_state.results | rejectattr('stdout', 'in', ['inactive', 'failed', 'unknown']) | list | length == 0
+        fail_msg: >-
+          Data service
+          {{ campaign_configuration_data_state.results | rejectattr('stdout', 'in', ['inactive', 'failed', 'unknown']) | map(attribute='item') | join(', ') }}
+          is already running on the candidate, so it did not start with the configuration of the source.
+          Next action: build the image again at step 4, so the service stays masked until the replacement is confirmed
+        quiet: true
+
     # As contas locais de A (dono e grupo dos arquivos) são aplicadas antes do bootstrap, só em candidatas AWS.
     # Sem o dono ou o grupo em B, a escrita não tem como ser fiel: recusa antes de qualquer mudança.
     - name: Read the candidate account databases before writing any file
@@ -58,7 +91,15 @@
       loop_control:
         label: "{{ item.unit }}"
       register: campaign_configuration_prior
+      become: true
       no_log: true
+
+    - name: Observe the folders of the data units before any change
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ campaign_configuration_plan.folders }}"
+      register: campaign_configuration_folders
+      become: true
 
     - name: Keep a private copy of each candidate file that already exists
       ansible.builtin.copy:
@@ -73,6 +114,17 @@
         label: "{{ item.item.unit }}"
       become: true
       no_log: true
+
+    # Só a pasta que falta: a que já existe em B fica com o dono e o modo da imagem.
+    - name: Create each folder of the data units that the image does not have
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ campaign_configuration_folders.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
+      become: true
 
     - name: Write each approved file with the owner, group and mode the source had
       ansible.builtin.copy:
@@ -91,18 +143,21 @@
 
     - name: Restore the SELinux labels of the written files
       ansible.builtin.command:
-        argv: [restorecon, -F, "{{ item.path }}"]
-      loop: "{{ campaign_configuration_record.files }}"
-      loop_control:
-        label: "{{ item.unit }}"
+        argv: [restorecon, -F, "{{ item }}"]
+      loop: "{{ campaign_configuration_plan.folders + (campaign_configuration_record.files | map(attribute='path') | list) }}"
       changed_when: false
       become: true
-      no_log: true
+
+    - name: Reload systemd so the drop-ins of the data units are read on their first start
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: campaign_configuration_plan.drop_ins
+      become: true
 
     - name: Check the syntax of each configured unit with its own binary
       ansible.builtin.command:
         argv: "{{ ['httpd', '-t'] if item == 'httpd.service' else ['nginx', '-t'] }}"
-      loop: "{{ campaign_configuration_record.files | map(attribute='unit') | unique | list }}"
+      loop: "{{ campaign_configuration_plan.http_units }}"
       register: campaign_configuration_syntax
       changed_when: false
       failed_when: false
@@ -161,6 +216,7 @@
       loop_control:
         label: "{{ item.unit }}"
       register: campaign_configuration_reread
+      become: true
       no_log: true
 
     - name: Read back the SELinux label of each written file
@@ -176,7 +232,7 @@
       become: true
       no_log: true
 
-    # O mesmo leitor que a N5 usa em A: a configuração efetiva de B tem de bater com a medida em A.
+    # O mesmo leitor que a N5 usa em A: a configuração efetiva de B tem de bater com a medida em A. Só HTTP.
     - name: Observe the effective configuration of the candidate with the reader the N5 uses
       ansible.builtin.command:
         argv:
@@ -186,6 +242,7 @@
           - ""
       register: campaign_configuration_observed
       changed_when: false
+      when: campaign_configuration_plan.http_units | union(campaign_configuration_record.active_units) | length > 0
       become: true
       no_log: true
 
@@ -195,7 +252,7 @@
           {{ campaign_configuration_record
              | samurai_configuration_receipt(campaign_configuration_reread.results,
                                              campaign_configuration_selinux.results,
-                                             campaign_configuration_observed.stdout | from_json,
+                                             campaign_configuration_observed.stdout | default('{}', true) | from_json,
                                              organization_id | int, samurai_execution_id,
                                              replacement.instance_id,
                                              campaign_configuration_active.results) }}
@@ -224,6 +281,19 @@
         label: "{{ item.item.unit }}"
       become: true
       no_log: true
+
+    - name: Remove the folders the failed change created
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ (campaign_configuration_folders.results | default([])) | rejectattr('stat.exists') | map(attribute='item') | list }}"
+      become: true
+
+    - name: Reload systemd so the data units forget the removed drop-ins
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: campaign_configuration_plan.drop_ins
+      become: true
 
     # Só quando a escrita chegou a acontecer: antes disso o serviço nunca leu a configuração que falhou.
     - name: Restart the units that were active in the source on their previous configuration
