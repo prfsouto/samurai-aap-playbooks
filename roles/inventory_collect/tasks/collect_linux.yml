@@ -701,6 +701,22 @@
   when: (ansible_facts.distribution | default('')) != 'RedHat'
   tags: [inventory_collect, collect]
 
+- name: "[inventory_collect] Record the data-mount observation, unavailable when it did not measure"
+  ansible.builtin.set_fact:
+    inventory_collect_service_data_mounts_fact: >-
+      {{ (inventory_collect_service_data_mounts.stdout | trim | from_json)
+         if ((inventory_collect_service_data_mounts.rc | default(1)) == 0
+             and (inventory_collect_service_data_mounts.stdout | default('') | trim) is match('^\{.*\}$'))
+         else {'status': 'unavailable', 'reason': 'root_refused' if _iic_mounts_refused else 'collector_failed'} }}
+  vars:
+    # O sudo não deixou o comando começar. Prazo estourado também sai sem `rc`, mas não é recusa do sudo.
+    _iic_mounts_refused: >-
+      {{ (inventory_collect_service_data_mounts.rc is not defined
+          and inventory_collect_service_data_mounts.timedout is not defined)
+         or inventory_collect_service_data_mounts.module_stderr is defined }}
+  when: (ansible_facts.service_mgr | default('')) == 'systemd'
+  tags: [inventory_collect, collect]
+
 # Falha de qualquer um dos dois relatórios vira `unavailable`: sem isso o REE leria ausência de LVM
 # onde a coleta simplesmente não conseguiu ver.
 - name: "[inventory_collect] Publish the LVM observation (unavailable when either report fails)"
@@ -729,10 +745,14 @@
              'lvm_physical_volumes': 'refused' if _iic_pvs_refused else
                                      ('ready' if (inventory_collect_lvm_pvs.rc | default(1)) == 0 else 'failed'),
              'lvm_logical_volumes': 'refused' if _iic_lvs_refused else
-                                    ('ready' if (inventory_collect_lvm_lvs.rc | default(1)) == 0 else 'failed')}}}) }}
+                                    ('ready' if (inventory_collect_lvm_lvs.rc | default(1)) == 0 else 'failed'),
+             'service_data_mounts': 'refused' if _iic_mounts_reason == 'root_refused' else
+                                    ('ready' if _iic_mounts_status == 'observed' else 'failed')}}}) }}
   vars:
     _iic_pvs_refused: "{{ inventory_collect_lvm_pvs.rc is not defined or inventory_collect_lvm_pvs.module_stderr is defined }}"
     _iic_lvs_refused: "{{ inventory_collect_lvm_lvs.rc is not defined or inventory_collect_lvm_lvs.module_stderr is defined }}"
+    _iic_mounts_status: "{{ (inventory_collect_service_data_mounts_fact | default({})).status | default('') }}"
+    _iic_mounts_reason: "{{ (inventory_collect_service_data_mounts_fact | default({})).reason | default('') }}"
   tags: [inventory_collect, collect]
 
 - name: "[inventory_collect] Observe the running kernel of the bound validation candidate"
