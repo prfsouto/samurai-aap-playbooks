@@ -4,6 +4,7 @@ Não inicia, recarrega nem configura serviço. Lê o estado das unidades registr
 só com alguma ativa, faz um GET local sem proxy e sem seguir redirecionamento.
 Compatível com o Python da plataforma do RHEL 8 (3.6).
 """
+import fnmatch
 import hashlib
 import json
 import os
@@ -232,28 +233,139 @@ def _static_root_files(directory):
     return candidates
 
 
+#: Linhas do DUMP_VHOSTS (httpd 2.4, ``dump_a_vhost``): endereço com um servidor só, ou NameVirtualHost com nomes.
+_VHOST_SECTION = re.compile(r"^VirtualHost configuration:[ \t]*\n(.*?)^ServerRoot: \"([^\"\n]+)\"$", re.M | re.S)
+_VHOST_SINGLE = re.compile(r"(\S+:(?:\d+|\*))\s+(\S+) \((/[^()\n]+):(\d+)\)")
+_VHOST_NAMED = re.compile(r"(\S+:(?:\d+|\*))\s+is a NameVirtualHost")
+_VHOST_ENTRY = re.compile(r"\s+(default server|port (?:\d+|\*) namevhost) (\S+) \((/[^()\n]+):(\d+)\)")
+_VHOST_ALIAS = re.compile(r"\s+(wild alias|alias) (\S+)")
+#: Quem atende ``127.0.0.1:80``: o endereço exato antes do curinga, como o httpd escolhe.
+LOCAL_ADDRESSES = ("127.0.0.1:80", "*:80")
+
+
+def virtual_hosts(section):
+    """``{endereço: {"default": fonte, "names": [(nome, curinga, fonte)]}}``; ``None`` se alguma linha não for reconhecida."""
+    hosts, current = {}, None
+    for line in section.splitlines():
+        if not line.strip():
+            continue
+        single, named = _VHOST_SINGLE.fullmatch(line), _VHOST_NAMED.fullmatch(line)
+        entry, alias = _VHOST_ENTRY.fullmatch(line), _VHOST_ALIAS.fullmatch(line)
+        if (single or named) and (single or named).group(1) in hosts:
+            return None
+        if single:
+            hosts[single.group(1)] = {"default": (single.group(3), int(single.group(4))), "names": []}
+            current = None
+        elif named:
+            current = hosts[named.group(1)] = {"default": None, "names": []}
+        elif entry and current is not None:
+            source = (entry.group(3), int(entry.group(4)))
+            if entry.group(1) == "default server":
+                current["default"] = source
+            else:
+                current["names"].append((entry.group(2).lower(), False, source))
+        elif alias and current is not None and current["names"]:
+            current["names"].append((alias.group(2).lower(), alias.group(1) == "wild alias", current["names"][-1][2]))
+        else:
+            return None
+    return hosts
+
+
+def serving_source(hosts, host):
+    """``(arquivo, linha)`` do virtual host que atende a leitura; ``None`` sem escolha única, ``()`` para o servidor principal."""
+    if any(address.endswith(":*") for address in hosts):
+        return None
+    group = next((hosts[address] for address in LOCAL_ADDRESSES if address in hosts), None)
+    if group is None:
+        return ()
+    name = (host or "127.0.0.1").lower()
+    exact = [source for known, wild, source in group["names"] if not wild and known == name]
+    if exact:
+        return exact[0]
+    if any(wild and fnmatch.fnmatchcase(name, known) for known, wild, _ in group["names"]):
+        return None
+    return group["default"]
+
+
+def virtual_host_root(source, server_root):
+    """DocumentRoot escrito direto no bloco ``<VirtualHost>`` de ``source``; ``""`` quando o bloco não define um.
+
+    ``None`` quando o valor pode vir de outro lugar (Include, macro, seção aninhada, variável) ou está ambíguo.
+    """
+    path, number = source
+    try:
+        with open(path, encoding="utf-8", errors="strict") as handle:
+            text = handle.read(BODY_LIMIT + 1)
+    except (OSError, UnicodeDecodeError):
+        return None
+    lines = text.splitlines()
+    if len(text) > BODY_LIMIT or number > len(lines) or not re.match(r"\s*<VirtualHost\s", lines[number - 1], re.I):
+        return None
+    roots, depth, carried = [], 0, ""
+    for line in lines[number:]:
+        line = carried + line.strip()
+        if line.endswith("\\") and not line.startswith("#"):
+            carried = line[:-1] + " "
+            continue
+        carried = ""
+        if not line or line.startswith("#"):
+            continue
+        if re.match(r"</VirtualHost>", line, re.I):
+            break
+        if re.match(r"(Include|IncludeOptional|Use)\s", line, re.I):
+            return None
+        depth += 1 if re.match(r"<[A-Za-z]", line) else -1 if line.startswith("</") else 0
+        found = re.fullmatch(r"DocumentRoot\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", line, re.I)
+        if found:
+            if depth:
+                return None
+            roots.append(next(value for value in found.groups() if value))
+    else:
+        return None
+    if len(roots) > 1 or any("${" in root or "%{" in root for root in roots):
+        return None
+    return os.path.join(server_root, roots[0]) if roots else ""
+
+
+def _document_root(text, hosts, host):
+    """Raiz de documentos que atende a leitura, ou ``None`` quando não há uma só resposta."""
+    main = re.findall(r'^Main DocumentRoot: "([^"\n]+)"$', text, re.M)
+    if len(main) != 1:
+        return None
+    source = serving_source(hosts, host)
+    if source is None:
+        return None
+    root = main[0]
+    if source:
+        own = virtual_host_root(source, _VHOST_SECTION.search(text).group(2))
+        if own is None:
+            return None
+        root = own or root
+    root = root.rstrip("/") or "/"
+    return root if os.path.isabs(root) and root.isprintable() and os.path.realpath(root) == root else None
+
+
 def root_content_sources(config, readings):
-    """Bind a stable GET to the one matching index file in the measured default DocumentRoot."""
+    """Bind a stable GET to the one matching index file in the DocumentRoot that serves it, virtual host included."""
     effective = config.get("effective") if isinstance(config, dict) else None
     if not isinstance(effective, dict) or effective.get("rc") != 0:
         return []
     text = effective.get("stdout", "")
-    if not isinstance(text, str) or not re.search(r"(?m)^VirtualHost configuration:\s*\nServerRoot:", text):
+    section = _VHOST_SECTION.search(text) if isinstance(text, str) else None
+    hosts = virtual_hosts(section.group(1)) if section else None
+    if hosts is None:
         return []
-    roots = re.findall(r'^Main DocumentRoot: "([^"\n]+)"$', text, re.M)
-    if len(roots) != 1 or not os.path.isabs(roots[0]) or not roots[0].isprintable():
-        return []
-    if os.path.realpath(roots[0]) != roots[0]:
-        return []
-    files = _static_root_files(roots[0])
     result = []
     for row in readings:
         if (row.get("uri") != URI or row.get("method") != "GET" or row.get("measured") is not True
                 or row.get("status") != 200 or row.get("repeat_status") != 200 or row.get("truncated") is not False
                 or row.get("dynamic") is not False or row.get("body_sha256") != row.get("repeat_sha256")):
             continue
+        root = _document_root(text, hosts, row.get("host"))
+        if root is None:
+            continue
         digest = row.get("body_sha256")
-        matches = files.get(digest, [])
+        matches = _static_root_files(root).get(digest, [])
         if len(matches) != 1:
             continue
         path = matches[0]

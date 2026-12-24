@@ -10,6 +10,7 @@
 #   - variável de conexão ou de escalonamento que o add_host não define (``ansible_become*``,
 #     ``ansible_ssh_*``, ``ansible_*_interpreter``, ``ansible_shell_executable``, ``ansible_password`` e afins);
 #   - conexão, porta, shell ou conta diferente do que o add_host derivou dos aliases ``target_*``;
+#   - ``ansible_facts`` no lançamento, que escolheria o interpretador das leituras feitas com root;
 #   - alias ``target_*`` fora do contrato do REE (valores fechados, porta e nomes com forma conferida).
 # A credencial de máquina governada (escolhida pelo REE) não passa por aqui: o AWX/AAP a entrega como
 # argumentos (``-u``, ``--become-method``, ``--become-user``) e respostas de prompt (senha SSH e de become),
@@ -38,6 +39,8 @@
   ansible.builtin.assert:
     that:
       - forbidden | length == 0
+      # Esta play não coleta fatos: ``ansible_facts`` preenchido aqui só pode ter vindo do lançamento.
+      - ansible_facts | default({}) | length == 0
       - (effective.ansible_connection | default('')) == (target_connection_type | default('ssh'))
       - (effective.ansible_port | default(0) | string) == (target_port | default(22) | string)
       - (effective.ansible_shell_type | default('')) == (target_shell_type | default('sh'))
@@ -51,7 +54,7 @@
               if (target_connection_type | default('ssh')) == 'winrm' else none)
     fail_msg: >-
       launch variables would change how the target is reached or elevated
-      ({{ forbidden | join(', ') if forbidden | length > 0 else 'connection, port, shell, account or address' }});
+      ({{ forbidden | join(', ') if forbidden | length > 0 else 'connection, port, shell, account, address or facts' }});
       nothing was run on the target
     quiet: true
   vars:

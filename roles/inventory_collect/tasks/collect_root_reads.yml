@@ -1,0 +1,27 @@
+---
+# Leituras fixas que só root enxerga: o comando inteiro está escrito aqui e nada do lançamento entra no argv.
+# RHEL as faz com root (decisão do dono de 23/12/2026, que amplia a D1); as outras distribuições, com a conta da coleta.
+
+- name: "[inventory_collect] Observe LVM physical volumes (read-only)"
+  ansible.builtin.command:
+    argv: [pvs, --reportformat, json, --units, b, --nosuffix, -o, "pv_name,vg_name,pv_uuid"]
+  register: inventory_collect_lvm_pvs
+  changed_when: false
+  failed_when: false
+  tags: [inventory_collect, collect]
+
+- name: "[inventory_collect] Observe LVM logical volumes and their segment types (read-only)"
+  ansible.builtin.command:
+    argv:
+      - lvs
+      - --reportformat
+      - json
+      - --units
+      - b
+      - --nosuffix
+      - -o
+      - "vg_name,lv_name,lv_path,lv_uuid,lv_attr,segtype,origin,pool_lv,lv_layout,lv_size"
+  register: inventory_collect_lvm_lvs
+  changed_when: false
+  failed_when: false
+  tags: [inventory_collect, collect]
