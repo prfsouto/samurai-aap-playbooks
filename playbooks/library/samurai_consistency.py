@@ -195,7 +195,8 @@ def main():
         evidence = fence.execute(module.params['command'])
         module.exit_json(changed=bool(journal.mutations or filesystem.mutations), consistency_observation=evidence)
     except (FenceRejected, BootFenceRejected, OSError, ValueError, KeyError, TypeError) as exc:
-        module.fail_json(changed=bool(journal.mutations or getattr(filesystem, "mutations", 0)), msg=str(exc))
+        module.fail_json(changed=bool(journal.mutations or getattr(filesystem, "mutations", 0)), msg=str(exc),
+                         source_state=getattr(exc, 'source_state', None))
     finally:
         os.close(lock)
 

@@ -121,6 +121,7 @@
               stage: "{{ ansible_failed_task.name | default('unknown') }}"
               reason: "{{ (ansible_failed_result.msg | default(ansible_failed_result.stderr | default('sem motivo reportado'), true)) | string | truncate(300, True, '') }}"
               emergency_unfreeze: "{{ samurai_emergency_unfreeze | default({}) }}"
+              source_state: "{{ ansible_failed_result.source_state | default('', true) }}"
         - name: Publish the consistency failure reason as a job artifact
           ansible.builtin.set_stats:
             data:
