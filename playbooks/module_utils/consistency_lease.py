@@ -11,7 +11,8 @@ from pathlib import Path
 
 
 class FenceRejected(RuntimeError):
-    pass
+    #: 'RELEASED' quando o próprio host devolveu a escrita à origem antes de recusar.
+    source_state = None
 
 
 CANDIDATE_RECEIPT_STATE = 'CANDIDATE_READ_ONLY'
@@ -148,9 +149,7 @@ class FilesystemFence:
                 raise FenceRejected('Persistent source boot fence was lost')
         for volume in (() if boot_readonly or record.get('protection') == 'boot_read_only' else mounts):
             if self.filesystem.freeze(volume['mount_point']):
-                record['state'] = 'UNCERTAIN'
-                self.store.write(record)
-                raise FenceRejected('Source fence was lost; refusing continuity proof')
+                self._refuse_lost_fence(record)
         if action == 'transfer':
             record['state'] = 'TRANSFERRED'
             self.store.write(record)
@@ -197,9 +196,14 @@ class FilesystemFence:
         """Candidata B para de gravar (remount ro + fstab ro). Primeiro passo do rollback pós-commit.
 
         Idempotente: relido com a candidata já somente leitura, confirma e devolve a mesma evidência.
+        B que nunca foi ativada, ou cuja ativação parou no meio, é bloqueada do mesmo jeito: o diário gravado
+        aqui faz uma ativação atrasada ser recusada, e o recibo prova que só A pode voltar a gravar.
         """
         record = self.store.read()
-        if not record or record['scope']['generation'] != scope['generation']:
+        if record is None:
+            record = dict(scope=scope, state='ACTIVATING', frozen=[], volumes=mounts,
+                          acquired_at=datetime.now(timezone.utc).isoformat())
+        if record['scope']['generation'] != scope['generation']:
             raise FenceRejected('No matching candidate generation')
         if record['scope']['organization_id'] != scope['organization_id']:
             raise FenceRejected('Foreign organization owns the candidate fence')
@@ -212,10 +216,10 @@ class FilesystemFence:
                     or not all(self.filesystem.is_readonly(v['mount_point']) for v in mounts)):
                 raise FenceRejected('Candidate read-only state no longer holds')
             return self.evidence(record)
-        if record['state'] != 'CANDIDATE_WRITABLE':
+        if record['state'] not in ('CANDIDATE_WRITABLE', 'ACTIVATING'):
             raise FenceRejected('Candidate is not writable; there is no write authority to block')
-        if record['boot_id'] != self.boot_id:
-            raise FenceRejected('Host reboot invalidated the candidate write activation')
+        # B reiniciada sobe gravável pelo fstab: o bloqueio é o mesmo, e a prova dele vem logo abaixo.
+        record['boot_id'] = self.boot_id
         self.filesystem.boot.protect(mounts, self.filesystem.boot.capture(mounts))
         for volume in mounts:
             self.filesystem.make_readonly(volume['mount_point'])
@@ -228,10 +232,11 @@ class FilesystemFence:
         return self.evidence(record)
 
     def restore_source(self, scope, mounts, parameters=None):
-        """Devolve a escrita à origem (fstab rw + thaw). Só roda com a lease TRANSFERRED.
+        """Devolve a escrita à origem (fstab rw + thaw) depois da confirmação da troca.
 
         Ação distinta do release_abort, que continua recusando TRANSFERRED. Exige o recibo
-        do bloqueio de B no próprio comando: sem ele, a origem não volta a gravar.
+        do bloqueio de B no próprio comando: sem ele, a origem não volta a gravar. Com ele, vale também para a
+        passagem que falhou antes de chegar aqui (HELD) e para a cerca que caiu depois da transferência.
         """
         verify_candidate_readonly_receipt(
             parameters.get('candidate_readonly_receipt') if isinstance(parameters, dict) else None)
@@ -248,10 +253,14 @@ class FilesystemFence:
             for volume in mounts:
                 self.filesystem.confirm_writable(volume['mount_point'])
             return self.evidence(record)
-        if record['state'] not in ('TRANSFERRED', 'RELEASING'):
-            raise FenceRejected('Source fence was not transferred; rollback cannot restore its writes')
+        if (record['state'] not in ('HELD', 'TRANSFERRED', 'RELEASING')
+                and not (record['state'] == 'UNCERTAIN' and record.get('lost_after_transfer') is True)):
+            raise FenceRejected('Source fence has no confirmed ownership; rollback cannot restore its writes')
         if record['boot_id'] != self.boot_id:
-            raise FenceRejected('Host reboot invalidated the transferred source fence')
+            # A reiniciada volta somente leitura pelo fstab da cerca; sem essa prova ela pode ter gravado, e recusa.
+            if not self._boot_read_only_holds(mounts):
+                raise FenceRejected('Host reboot invalidated the transferred source fence')
+            record.update(boot_id=self.boot_id, protection='boot_read_only')
         # RELEASING é retomada de uma tentativa interrompida: o fluxo abaixo é idempotente.
         record['state'] = 'RELEASING'
         self.store.write(record)
@@ -282,9 +291,28 @@ class FilesystemFence:
             return
         for volume in mounts:
             if self.filesystem.freeze(volume['mount_point']):
-                record['state'] = 'UNCERTAIN'
-                self.store.write(record)
-                raise FenceRejected('Source fence was lost; refusing continuity proof')
+                self._refuse_lost_fence(record)
+
+    def _refuse_lost_fence(self, record):
+        """A cerca caiu por fora e a prova acabou de congelar de novo.
+
+        Antes da transferência nada saiu de A: devolve a escrita e recusa, sem deixar volume congelado. O diário
+        passa por RELEASING, que o release_abort seguinte termina se a devolução for interrompida.
+        Depois da transferência B pode estar gravando: A continua parada, e só o rollback com o recibo de B a devolve.
+        """
+        if record['state'] != 'HELD':
+            record.update(state='UNCERTAIN', lost_after_transfer=True)
+            self.store.write(record)
+            raise FenceRejected('Source fence was lost; refusing continuity proof')
+        record['state'] = 'RELEASING'
+        self.store.write(record)
+        self._compensate_owned(record)
+        record.update(state='RELEASED', frozen=[])
+        self.store.write(record)
+        lost = FenceRejected('Source fence was lost; refusing continuity proof. The source server is writing '
+                             'again. Roll back, then start the replacement again')
+        lost.source_state = 'RELEASED'
+        raise lost
 
     def _list_volume(self, mount):
         if self.lister is not None:

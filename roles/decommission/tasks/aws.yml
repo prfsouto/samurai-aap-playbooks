@@ -121,18 +121,31 @@
     - action | default('') == 'candidate_teardown'
   tags: [decommission, data_sync, cleanup]
 
-- name: "[decommission] Delete exact candidate data volumes and prior root snapshots"
-  samurai_aws_candidate_cleanup:
-    manifest: "{{ samurai_cleanup_cloud_context.manifest }}"
-    region: "{{ region }}"
-    account_id: "{{ samurai_cleanup_cloud_context.account_id }}"
-    instance_id: "{{ old_server.instance_id }}"
-  delegate_to: localhost
-  register: samurai_candidate_artifact_cleanup
+- name: "[decommission] Remove the candidate artifacts, or publish what stopped it"
   when:
     - samurai_campaign_id is defined
     - action | default('') == 'candidate_teardown'
   tags: [decommission, data_sync, cleanup]
+  block:
+    - name: "[decommission] Delete exact candidate data volumes and prior root snapshots"
+      samurai_aws_candidate_cleanup:
+        manifest: "{{ samurai_cleanup_cloud_context.manifest }}"
+        region: "{{ region }}"
+        account_id: "{{ samurai_cleanup_cloud_context.account_id }}"
+        instance_id: "{{ old_server.instance_id }}"
+      delegate_to: localhost
+      register: samurai_candidate_artifact_cleanup
+  rescue:
+    # Sem o artefato, a execução mostraria só "decommission job failed": o motivo e a ação ficariam no log do AAP.
+    - name: "[decommission] Publish what stopped the candidate cleanup"
+      ansible.builtin.set_stats:
+        data:
+          cloud_cleanup_refusal: "{{ ansible_failed_result.msg | default('Candidate cleanup failed', true) | string | truncate(400, True, '') }}"
+        aggregate: false
+        per_host: false
+    - name: "[decommission] Keep the job failed with that reason"
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg | default('Candidate cleanup failed', true) }}"
 
 - name: "[decommission] Publish candidate artifact absence"
   ansible.builtin.set_stats:

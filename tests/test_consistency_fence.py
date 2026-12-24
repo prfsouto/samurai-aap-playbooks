@@ -229,7 +229,9 @@ def test_lost_kernel_fence_cannot_be_relabelled_held():
     fs.frozen.clear()
     with pytest.raises(FenceRejected, match='lost'):
         fence.execute(command('inspect'))
-    assert store.record['state'] == 'UNCERTAIN'
+    assert (store.record['state'], store.record['frozen']) == ('RELEASED', [])
+    with pytest.raises(FenceRejected, match='not held'):
+        fence.execute(command('inspect'))
 
 
 def test_changed_volume_manifest_cannot_release_original_fence():
