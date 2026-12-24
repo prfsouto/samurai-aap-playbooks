@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from datetime import datetime, timezone
@@ -16,13 +17,22 @@ class FenceRejected(RuntimeError):
 
 
 CANDIDATE_RECEIPT_STATE = 'CANDIDATE_READ_ONLY'
+CANDIDATE_STOPPED_STATE = 'CANDIDATE_STOPPED'
+
+
+def _receipt_digest(**observation):
+    encoded = json.dumps(observation, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def candidate_receipt_digest(observation_id, job_id, state=CANDIDATE_RECEIPT_STATE):
     """Digest do recibo do bloqueio da candidata, na mesma forma usada pelo coordenador do engine."""
-    encoded = json.dumps({'job_id': job_id, 'observation_id': observation_id, 'state': state},
-                         sort_keys=True, separators=(',', ':'))
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return _receipt_digest(observation_id=observation_id, job_id=job_id, state=state)
+
+
+def candidate_stopped_digest(observation_id, instance_id, observed_at, state=CANDIDATE_STOPPED_STATE):
+    """Digest da prova de que a AWS parou a candidata, na mesma forma do recibo de somente leitura."""
+    return _receipt_digest(observation_id=observation_id, instance_id=instance_id, observed_at=observed_at, state=state)
 
 
 def verify_candidate_readonly_receipt(receipt):
@@ -37,6 +47,40 @@ def verify_candidate_readonly_receipt(receipt):
             or type(job_id) is not int or job_id <= 0 or receipt['state'] != CANDIDATE_RECEIPT_STATE
             or receipt['digest'] != candidate_receipt_digest(observation_id, job_id)):
         raise FenceRejected('Candidate read-only receipt does not match its observation')
+
+
+def verify_candidate_stopped_receipt(receipt, *, source_instance_id, candidate_instance_id):
+    """A origem também volta a gravar com a prova de que a AWS parou B: instância parada não grava.
+
+    ``source_instance_id`` é a instância deste host, conferida pelo módulo antes da cerca. ``candidate_instance_id``
+    é a candidata registrada na execução; o recibo vem da leitura da AWS, e os dois têm de dizer a mesma instância.
+    Recibo com campos extras ou faltando, ou com digest que não confere com a observação: recusa.
+    """
+    if (not isinstance(receipt, dict)
+            or set(receipt) != {'observation_id', 'instance_id', 'state', 'observed_at', 'digest'}):
+        raise FenceRejected('Candidate stop receipt is missing or malformed')
+    observed = {key: receipt[key] for key in ('observation_id', 'instance_id', 'observed_at')}
+    if (any(not isinstance(value, str) or not value.strip() or len(value) > 128 for value in observed.values())
+            or receipt['state'] != CANDIDATE_STOPPED_STATE
+            or receipt['digest'] != candidate_stopped_digest(**observed)):
+        raise FenceRejected('Candidate stop receipt does not match its observation')
+    if (not re.fullmatch(r'i-[0-9a-z]+', receipt['instance_id']) or receipt['instance_id'] != candidate_instance_id
+            or not source_instance_id or candidate_instance_id == source_instance_id):
+        raise FenceRejected('Candidate stop receipt does not name the candidate instance of this execution')
+
+
+def verify_candidate_receipt(parameters, *, source_instance_id):
+    """Uma prova, e só uma, de que B não grava: somente leitura no próprio host, ou instância parada na AWS."""
+    parameters = parameters if isinstance(parameters, dict) else {}
+    readonly = parameters.get('candidate_readonly_receipt')
+    stopped = parameters.get('candidate_stopped_receipt')
+    if (readonly is None) == (stopped is None):
+        raise FenceRejected('Source restore requires exactly one candidate receipt')
+    if stopped is None:
+        verify_candidate_readonly_receipt(readonly)
+    else:
+        verify_candidate_stopped_receipt(stopped, source_instance_id=source_instance_id,
+                                         candidate_instance_id=parameters.get('candidate_instance_id'))
 
 
 class FilesystemFence:
@@ -234,12 +278,11 @@ class FilesystemFence:
     def restore_source(self, scope, mounts, parameters=None):
         """Devolve a escrita à origem (fstab rw + thaw) depois da confirmação da troca.
 
-        Ação distinta do release_abort, que continua recusando TRANSFERRED. Exige o recibo
-        do bloqueio de B no próprio comando: sem ele, a origem não volta a gravar. Com ele, vale também para a
-        passagem que falhou antes de chegar aqui (HELD) e para a cerca que caiu depois da transferência.
+        Ação distinta do release_abort, que continua recusando TRANSFERRED. Exige no próprio comando a prova de
+        que B não grava (bloqueio no host ou parada na AWS): sem ela, a origem não volta a gravar. Com ela, vale
+        também para a passagem que falhou antes de chegar aqui (HELD) e para a cerca que caiu depois da transferência.
         """
-        verify_candidate_readonly_receipt(
-            parameters.get('candidate_readonly_receipt') if isinstance(parameters, dict) else None)
+        verify_candidate_receipt(parameters, source_instance_id=scope.get('source_instance_id'))
         record = self.store.read()
         if not record or record['scope']['generation'] != scope['generation']:
             raise FenceRejected('No matching fence generation')
@@ -298,7 +341,8 @@ class FilesystemFence:
 
         Antes da transferência nada saiu de A: devolve a escrita e recusa, sem deixar volume congelado. O diário
         passa por RELEASING, que o release_abort seguinte termina se a devolução for interrompida.
-        Depois da transferência B pode estar gravando: A continua parada, e só o rollback com o recibo de B a devolve.
+        Depois da transferência B pode estar gravando: A continua parada, e só o rollback com a prova de que B
+        não grava a devolve.
         """
         if record['state'] != 'HELD':
             record.update(state='UNCERTAIN', lost_after_transfer=True)
