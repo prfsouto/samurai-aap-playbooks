@@ -155,6 +155,22 @@
             - ansible.builtin.set_fact:
                 data_sync_done: "{{ campaign_data_sync_publication.ansible_stats.data.data_sync_done }}"
 
+        - name: "Read the source local accounts before any candidate service starts (AWS candidates only)"
+          ansible.builtin.include_tasks:
+            file: tasks/campaign_local_accounts_read.yml
+            apply:
+              delegate_to: localhost
+          when:
+            - not (samurai_candidate_windows | bool)
+            - samurai_destination_provider == 'aws'
+
+        - name: "Apply the source local accounts before bootstrap and before any service uses them (AWS candidates only)"
+          ansible.builtin.include_tasks: tasks/campaign_local_accounts_apply.yml
+          when:
+            - not (samurai_candidate_windows | bool)
+            - samurai_destination_provider == 'aws'
+            - campaign_local_accounts_applicable | default(false) | bool
+
         - name: "Bootstrap the candidate without formatting replicated volumes"
           ansible.builtin.include_role:
             name: bootstrap

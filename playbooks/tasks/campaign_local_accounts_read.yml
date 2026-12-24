@@ -1,0 +1,41 @@
+---
+- name: Require a Linux candidate and the reserved member before reading local accounts
+  ansible.builtin.assert:
+    that:
+      - not (samurai_candidate_windows | bool)
+      - samurai_engine_callback_auth is sameas true
+      - samurai_engine_base_url is match('^https://')
+      - replacement.source_instance_id == samurai_source_instance_id
+      - replacement.instance_id != samurai_source_instance_id
+      - replacement.execution_id == samurai_execution_id
+      - replacement.hostname == inventory_hostname
+    quiet: true
+
+- name: Load the private credential for the local accounts read
+  ansible.builtin.include_tasks: data_continuity_callback_auth.yml
+  vars:
+    data_continuity_callback_operation: read-local-accounts
+
+- name: Read the source local accounts through the authorized callback
+  ansible.builtin.uri:
+    url: "{{ samurai_engine_base_url | regex_replace('/$', '') }}/campaign-executions/{{ samurai_campaign_server_execution_id }}/data-continuity/read-local-accounts"
+    method: POST
+    headers: "{{ data_continuity_callback_headers }}"
+    body_format: json
+    body:
+      source_instance_id: "{{ samurai_source_instance_id }}"
+    follow_redirects: none
+    validate_certs: true
+    status_code: [200, 425]
+    timeout: 120
+  register: campaign_local_accounts_source
+  until: campaign_local_accounts_source.status | default(0) | int != 425
+  retries: 30
+  delay: 2
+  no_log: true
+
+- name: Keep the source record in memory only for the apply step
+  ansible.builtin.set_fact:
+    campaign_local_accounts_record: "{{ campaign_local_accounts_source.json }}"
+    campaign_local_accounts_applicable: "{{ campaign_local_accounts_source.json.applicable | default(true) | bool }}"
+  no_log: true

@@ -1,0 +1,388 @@
+---
+# Applied on the candidate before its bootstrap and before any service that uses these accounts.
+# The replicated data volumes are not mounted yet (data_volume_guard mounts them after the final copy),
+# so ownership by uid/gid copied by data_sync resolves to a name when the account exists and they mount.
+- name: Require the reviewed record and the reserved candidate
+  ansible.builtin.assert:
+    that:
+      - ansible_connection == 'ssh'
+      - inventory_hostname == replacement.hostname
+      - ansible_host == data_continuity_candidate_address
+      - replacement.instance_id != samurai_source_instance_id
+      - campaign_local_accounts_record.schema == 'samurai.local_accounts/v1'
+      - campaign_local_accounts_record.organization_id | string == organization_id | string
+      - campaign_local_accounts_record.execution_id == samurai_execution_id
+    quiet: true
+  no_log: true
+
+- name: Read the candidate account databases before planning
+  ansible.builtin.getent:
+    database: "{{ item }}"
+  loop: [passwd, group]
+  no_log: true
+
+- name: Observe the sudoers files of the source that the candidate already holds
+  become: true
+  ansible.builtin.stat:
+    path: "/etc/sudoers.d/{{ item.name }}"
+  loop: "{{ campaign_local_accounts_record.sudoers }}"
+  register: campaign_local_accounts_sudoers_stat
+  no_log: true
+
+- name: Read those existing sudoers files to compare their rules
+  become: true
+  ansible.builtin.slurp:
+    src: "/etc/sudoers.d/{{ item.name }}"
+  loop: "{{ campaign_local_accounts_sudoers_stat.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+  register: campaign_local_accounts_sudoers_slurp
+  no_log: true
+
+- name: Observe the home directories of the source accounts in the candidate
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item.home }}"
+  loop: "{{ campaign_local_accounts_record.accounts }}"
+  register: campaign_local_accounts_home_stat
+  no_log: true
+
+- name: Observe the authorized_keys of the source accounts in the candidate
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item.home }}/.ssh/authorized_keys"
+  loop: "{{ campaign_local_accounts_record.accounts | selectattr('authorized_keys') | list }}"
+  register: campaign_local_accounts_keys_stat
+  no_log: true
+
+- name: Observe the ssh directories of the source accounts that take key lines in the candidate
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item.home }}/.ssh"
+  loop: "{{ campaign_local_accounts_record.accounts | selectattr('authorized_keys') | list }}"
+  register: campaign_local_accounts_ssh_stat
+  no_log: true
+
+- name: Read those existing authorized_keys to add only the lines that are missing
+  become: true
+  ansible.builtin.slurp:
+    src: "{{ item.home }}/.ssh/authorized_keys"
+  loop: "{{ campaign_local_accounts_keys_stat.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+  register: campaign_local_accounts_keys_slurp
+  no_log: true
+
+- name: Name what this execution will create, so the undo removes only that
+  ansible.builtin.set_fact:
+    campaign_local_accounts_keys_created: >-
+      {{ campaign_local_accounts_keys_stat.results | rejectattr('stat.exists') | map(attribute='item.home')
+         | map('regex_replace', '$', '/.ssh/authorized_keys') | list }}
+    campaign_local_accounts_ssh_created: >-
+      {{ campaign_local_accounts_ssh_stat.results | rejectattr('stat.exists') | map(attribute='item.home')
+         | map('regex_replace', '$', '/.ssh') | list }}
+  no_log: true
+
+- name: Plan the carry without changing the candidate
+  ansible.builtin.set_fact:
+    campaign_local_accounts_plan: >-
+      {{ campaign_local_accounts_record
+         | samurai_local_accounts_plan(ansible_facts.getent_passwd, ansible_facts.getent_group,
+                                       campaign_local_accounts_sudoers_stat.results,
+                                       campaign_local_accounts_sudoers_slurp.results,
+                                       campaign_local_accounts_home_stat.results,
+                                       campaign_local_accounts_keys_slurp.results,
+                                       (data_sync_items | default([])) | map(attribute='mount_point') | list) }}
+  no_log: true
+
+- name: Refuse before any change when a name, an id or a data owner collides in the candidate
+  ansible.builtin.assert:
+    that:
+      - campaign_local_accounts_plan.conflicts | length == 0
+    fail_msg: "Local account conflict in the candidate: {{ campaign_local_accounts_plan.conflicts | join('; ') }}"
+    quiet: true
+
+# Every account of the candidate that A does not carry, whatever its shell: a copied group rule can reach any of them.
+- name: Name the candidate's accounts that the carry does not bring
+  ansible.builtin.set_fact:
+    campaign_local_accounts_other: "{{ ansible_facts.getent_passwd | samurai_other_accounts(campaign_local_accounts_record) }}"
+  no_log: true
+
+- name: Measure the effective sudo rules of those accounts before the carry changes anything
+  become: true
+  ansible.builtin.command:
+    argv: [/usr/bin/sudo, -n, -l, -U, "{{ item.name }}"]
+  loop: "{{ campaign_local_accounts_other }}"
+  register: campaign_local_accounts_privilege_before
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+# From here on the candidate changes. Any refusal or error below undoes what this execution created, then stops.
+- name: Carry the source accounts and undo this execution's changes when any step fails
+  block:
+    - name: Create the groups the candidate lacks
+      become: true
+      ansible.builtin.group:
+        name: "{{ item.name }}"
+        gid: "{{ item.gid }}"
+        state: present
+      loop: "{{ campaign_local_accounts_plan.groups_create }}"
+      no_log: true
+
+    - name: Create the accounts the candidate lacks with the source uid and gid, password locked
+      become: true
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        uid: "{{ item.uid }}"
+        group: "{{ item.group }}"
+        groups: "{{ item.groups }}"
+        append: true
+        shell: "{{ item.shell }}"
+        home: "{{ item.home }}"
+        create_home: false
+        password: "!"
+        update_password: on_create
+        system: false
+        state: present
+      loop: "{{ campaign_local_accounts_plan.users_create }}"
+      no_log: true
+
+    - name: Create each home the candidate lacks with the source owner and mode, without copying content
+      become: true
+      ansible.builtin.file:
+        path: "{{ item.home }}"
+        state: directory
+        owner: "{{ item.name }}"
+        group: "{{ item.group }}"
+        mode: "{{ '%04o' | format(item.home_mode) }}"
+      loop: "{{ campaign_local_accounts_plan.users_create | selectattr('home_action', 'equalto', 'create') | list }}"
+      no_log: true
+
+    - name: Create the ssh directory of accounts that receive key lines
+      become: true
+      ansible.builtin.file:
+        path: "{{ item.home }}/.ssh"
+        state: directory
+        owner: "{{ item.name }}"
+        group: "{{ item.group }}"
+        mode: "0700"
+      loop: "{{ campaign_local_accounts_plan.keys_add }}"
+      no_log: true
+
+    - name: Add the missing key lines to authorized_keys, keeping every line the candidate already has
+      become: true
+      ansible.builtin.lineinfile:
+        path: "{{ item.0.home }}/.ssh/authorized_keys"
+        line: "{{ item.1 }}"
+        create: true
+        owner: "{{ item.0.name }}"
+        group: "{{ item.0.group }}"
+        mode: "0600"
+      loop: "{{ campaign_local_accounts_plan.keys_add | subelements('lines') }}"
+      no_log: true
+
+    - name: Publish each sudoers file only after visudo accepts its exact bytes
+      become: true
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/{{ item.name }}"
+        content: "{{ item.content_b64 | b64decode }}"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "/usr/sbin/visudo -cf %s"
+      loop: "{{ campaign_local_accounts_plan.sudoers_create }}"
+      no_log: true
+
+    - name: Read the candidate account databases back
+      ansible.builtin.getent:
+        database: "{{ item }}"
+      loop: [passwd, group]
+      no_log: true
+
+    - name: Observe the published sudoers files back
+      become: true
+      ansible.builtin.stat:
+        path: "/etc/sudoers.d/{{ item.name }}"
+      loop: "{{ campaign_local_accounts_record.sudoers }}"
+      register: campaign_local_accounts_sudoers_reread_stat
+      no_log: true
+
+    - name: Read the published sudoers files back to compare their rules
+      become: true
+      ansible.builtin.slurp:
+        src: "/etc/sudoers.d/{{ item.name }}"
+      loop: "{{ campaign_local_accounts_sudoers_reread_stat.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      register: campaign_local_accounts_sudoers_reread_slurp
+      no_log: true
+
+    - name: Observe the authorized_keys back, for the accounts that have keys
+      become: true
+      ansible.builtin.stat:
+        path: "{{ item.home }}/.ssh/authorized_keys"
+      loop: "{{ campaign_local_accounts_record.accounts | selectattr('authorized_keys') | list }}"
+      register: campaign_local_accounts_keys_reread_stat
+      no_log: true
+
+    - name: Read the authorized_keys back to prove every source line is there
+      become: true
+      ansible.builtin.slurp:
+        src: "{{ item.home }}/.ssh/authorized_keys"
+      loop: "{{ campaign_local_accounts_keys_reread_stat.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      register: campaign_local_accounts_keys_reread_slurp
+      no_log: true
+
+    - name: Measure the effective sudo rules of every carried account and of the other accounts after the carry
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/bin/sudo, -n, -l, -U, "{{ item.name }}"]
+      loop: "{{ campaign_local_accounts_record | samurai_privilege_targets(campaign_local_accounts_other) }}"
+      register: campaign_local_accounts_privilege
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Check the sudo syntax of the whole configuration, not only each file
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/sbin/visudo, -c]
+      changed_when: false
+      failed_when: false
+      register: campaign_local_accounts_visudo
+      no_log: true
+
+    # A refused whole set is undone for the files this execution created, and nothing else is touched.
+    - name: Remove only the sudoers files this execution created when the whole set is refused
+      become: true
+      ansible.builtin.file:
+        path: "/etc/sudoers.d/{{ item.name }}"
+        state: absent
+      loop: "{{ campaign_local_accounts_plan.sudoers_create }}"
+      when: campaign_local_accounts_visudo.rc != 0
+      no_log: true
+
+    - name: Check the sudo syntax again after removing this execution's files
+      become: true
+      ansible.builtin.command:
+        argv: [/usr/sbin/visudo, -c]
+      changed_when: false
+      failed_when: false
+      register: campaign_local_accounts_visudo_again
+      when: campaign_local_accounts_visudo.rc != 0
+      no_log: true
+
+    - name: Stop with the reason when sudo still refuses the whole set
+      ansible.builtin.fail:
+        msg: >-
+          sudo refused the whole set of local account files (rc {{ campaign_local_accounts_visudo.rc }}).
+          Only the files created by this execution were removed (rc after removal {{ campaign_local_accounts_visudo_again.rc }}).
+      when: campaign_local_accounts_visudo.rc != 0
+
+    - name: Require a clean sudo check before the receipt is built
+      ansible.builtin.assert:
+        that:
+          - campaign_local_accounts_visudo.rc == 0
+        quiet: true
+
+    # One verdict: the other accounts' sudo privilege, the carried accounts' identity, sudoers, keys and sudo rules.
+    - name: Verify the carry against the source
+      ansible.builtin.set_fact:
+        campaign_local_accounts_verification: >-
+          {{ campaign_local_accounts_record
+             | samurai_local_accounts_verify(campaign_local_accounts_plan,
+                                             ansible_facts.getent_passwd, ansible_facts.getent_group,
+                                             campaign_local_accounts_sudoers_reread_stat.results,
+                                             campaign_local_accounts_sudoers_reread_slurp.results,
+                                             campaign_local_accounts_keys_reread_slurp.results,
+                                             campaign_local_accounts_privilege_before.results,
+                                             campaign_local_accounts_privilege.results,
+                                             replacement.instance_id) }}
+      no_log: true
+
+    - name: Stop with the reason when the verification refuses the candidate
+      ansible.builtin.fail:
+        msg: "{{ campaign_local_accounts_verification.error }}"
+      when: not (campaign_local_accounts_verification.ok | bool)
+
+    - name: Retain the verification receipt without any key or sudoers content
+      ansible.builtin.set_fact:
+        campaign_local_accounts_receipt: "{{ campaign_local_accounts_verification.receipt }}"
+      no_log: true
+
+  rescue:
+    - name: Remove only the sudoers files this execution published
+      become: true
+      ansible.builtin.file:
+        path: "/etc/sudoers.d/{{ item.name }}"
+        state: absent
+      loop: "{{ campaign_local_accounts_plan.sudoers_create }}"
+      register: campaign_local_accounts_undo_sudoers
+      failed_when: false
+      no_log: true
+
+    - name: Remove the key lines this execution added
+      become: true
+      ansible.builtin.lineinfile:
+        path: "{{ item.0.home }}/.ssh/authorized_keys"
+        line: "{{ item.1 }}"
+        state: absent
+      loop: "{{ campaign_local_accounts_plan.keys_add | subelements('lines') }}"
+      register: campaign_local_accounts_undo_lines
+      failed_when: false
+      no_log: true
+
+    - name: Remove the authorized_keys files this execution created
+      become: true
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ campaign_local_accounts_keys_created }}"
+      register: campaign_local_accounts_undo_key_files
+      failed_when: false
+      no_log: true
+
+    - name: Remove the ssh directories this execution created, only when they are empty
+      become: true
+      ansible.builtin.command:
+        argv: [/bin/sh, -c, 'rmdir "$1" 2>/dev/null; test ! -e "$1"', sh, "{{ item }}"]
+      loop: "{{ campaign_local_accounts_ssh_created }}"
+      register: campaign_local_accounts_undo_ssh
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Remove the accounts this execution created, with their homes only when it created the home
+      become: true
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        state: absent
+        remove: "{{ item.home_action == 'create' }}"
+      loop: "{{ campaign_local_accounts_plan.users_create }}"
+      register: campaign_local_accounts_undo_users
+      failed_when: false
+      no_log: true
+
+    - name: Remove the groups this execution created
+      become: true
+      ansible.builtin.group:
+        name: "{{ item.name }}"
+        state: absent
+      loop: "{{ campaign_local_accounts_plan.groups_create }}"
+      register: campaign_local_accounts_undo_groups
+      failed_when: false
+      no_log: true
+
+    - name: Name what the undo could not remove
+      ansible.builtin.set_fact:
+        campaign_local_accounts_undo_left: >-
+          {{ (campaign_local_accounts_undo_sudoers.results | selectattr('failed') | map(attribute='item.name') | list)
+             + (campaign_local_accounts_undo_key_files.results | selectattr('failed') | map(attribute='item') | list)
+             + (campaign_local_accounts_undo_ssh.results | selectattr('failed') | map(attribute='item') | list)
+             + (campaign_local_accounts_undo_users.results | selectattr('failed') | map(attribute='item.name') | list)
+             + (campaign_local_accounts_undo_groups.results | selectattr('failed') | map(attribute='item.name') | list) }}
+        campaign_local_accounts_undo_lines_left: "{{ campaign_local_accounts_undo_lines.results | selectattr('failed') | list | length }}"
+      no_log: true
+
+    - name: Stop with the original reason, the account names and what the undo left
+      ansible.builtin.fail:
+        msg: >-
+          {{ (campaign_local_accounts_verification | default({})).error | default(ansible_failed_result.msg | default('the local accounts carry failed', true), true) }}
+          {{ 'Undo incomplete, still present: ' ~ (campaign_local_accounts_undo_left | join(', ')) ~ '; key lines not removed: ' ~ campaign_local_accounts_undo_lines_left ~ '.'
+             if (campaign_local_accounts_undo_left | length > 0 or campaign_local_accounts_undo_lines_left | int > 0)
+             else 'Undo complete: sudoers, key lines, key files, accounts and groups created by this execution were removed.' }}
