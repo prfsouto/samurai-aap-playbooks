@@ -31,6 +31,9 @@ class UnitPorts:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=600, check=False)
         except FileNotFoundError:
             return 127, '', 'command not found'
+        except subprocess.TimeoutExpired:
+            # O systemd segue com a partida ou a parada: quem chamou lê o estado da unidade e diz o que viu.
+            return 124, '', 'command timed out'
         return done.returncode, done.stdout, done.stderr
 
     @staticmethod

@@ -38,6 +38,7 @@ MARIA_STATE_SQL = 'SELECT @@read_only, @@innodb_read_only'
 MARIA_WRITE_SQL = ('SET SESSION sql_log_bin = 0; START TRANSACTION; '
                    'CREATE TEMPORARY TABLE mysql.samurai_prova_escrita (v INT) ENGINE=InnoDB; '
                    'INSERT INTO mysql.samurai_prova_escrita VALUES (1); ROLLBACK;')
+STATE_QUERY_FAILED = 'the state query failed'
 # Só a recusa de autenticação do próprio banco vira "não medido" (mensagens exatas do PostgreSQL e do
 # MariaDB). Permissão negada no sistema de arquivos ou no serviço é falha, nunca "não medido".
 AUTH_MARKERS = ('peer authentication failed', 'password authentication failed', 'access denied for user')
@@ -167,8 +168,10 @@ def start_units(units, ports, journal):
             rc, _, _ = ports.run(['systemctl', 'unmask', name])
             if rc:
                 raise UnitRejected(f'{name}: unmask was not confirmed')
-        ports.run(['systemctl', 'start', unit])
-        state = wait_for(ports, unit, lambda s: s['active'] == 'active', START_WAIT_SECONDS[entry['engine']])
+        begun = ports.monotonic()
+        ports.run(['systemctl', 'start', unit])  # espera a partida: o tempo dela conta no prazo da unidade
+        state = wait_for(ports, unit, lambda s: s['active'] == 'active',
+                         START_WAIT_SECONDS[entry['engine']] - (ports.monotonic() - begun))
         if state['condition'] == 'no':
             raise UnitRejected(f'{unit}: skipped by its start condition; it did not start')
         if state['active'] == 'failed':
@@ -180,8 +183,12 @@ def start_units(units, ports, journal):
     return rows
 
 
-def _failure(stderr, reason):
+def _failure(rc, stderr, reason):
     """Sem acesso local ao banco a verificação sai como 'não medida'; o texto do erro não entra no resultado."""
+    if rc == 127:
+        return {'status': 'unmeasured', 'reason': 'the database client is not installed on this server'}
+    if rc == 124:
+        return {'status': 'failed', 'reason': 'the database did not answer in time'}
     text = (stderr or '').lower()
     if any(marker in text for marker in AUTH_MARKERS):
         return {'status': 'unmeasured', 'reason': 'local access to the database was refused'}
@@ -225,16 +232,17 @@ def compare_settings(source, target):
 
 def _probe_postgresql(ports, access=None):
     where = ['-h', access['host'], '-p', access['port'], '-d', 'postgres'] if access else []
-    base = ['runuser', '-u', (access or {}).get('user', 'postgres'), '--', 'psql', *where, '-X', '-A', '-t',
-            '-v', 'ON_ERROR_STOP=1', '-c']
+    client = ['runuser', '-u', (access or {}).get('user', 'postgres'), '--', 'psql']
+    base = client + [*where, '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c']
     rc, out, err = ports.run(base + [PG_STATE_SQL])
     if rc:
-        return _failure(err, 'the state query failed')
+        # O runuser do RHEL 8 e 9 sai com 1 quando o psql não existe, igual a uma consulta que falhou.
+        return _failure(127 if ports.run(client + ['--version'])[0] else rc, err, STATE_QUERY_FAILED)
     if out.strip() != 'f':
         return {'status': 'failed', 'reason': 'the database is in recovery or standby'}
     rc, _, err = ports.run(base + [PG_WRITE_SQL])
     if rc:
-        return _failure(err, 'the write transaction was not confirmed')
+        return _failure(rc, err, 'the write transaction was not confirmed')
     return {'status': 'verified', 'read': True, 'write': 'transaction_committed',
             'trace': 'WAL and temporary table catalog'}
 
@@ -247,12 +255,12 @@ def _probe_mariadb(ports, access=None):
         client = ['mysql']
         rc, out, err = ports.run(client + options + [MARIA_STATE_SQL])
     if rc:
-        return _failure(err, 'the state query failed')
+        return _failure(rc, err, STATE_QUERY_FAILED)
     if out.split() != ['0', '0']:
         return {'status': 'failed', 'reason': 'the database is read only'}
     rc, _, err = ports.run(client + options + [MARIA_WRITE_SQL])
     if rc:
-        return _failure(err, 'the write outside the binary log was not confirmed')
+        return _failure(rc, err, 'the write outside the binary log was not confirmed')
     return {'status': 'verified', 'read': True, 'write': 'rolled_back_outside_binlog', 'read_only': False}
 
 
@@ -267,15 +275,27 @@ def _probe_generic(unit, ports):
     return {'status': 'verified', 'settled_seconds': SETTLE_SECONDS}
 
 
+def _own_access(ports, main_pid):
+    socket = listening_socket(ports, main_pid)
+    return socket and {'socket': socket, 'host': os.path.dirname(socket), 'port': socket.rsplit('.', 1)[-1]}
+
+
 def _probe_database(entry, ports, main_pid, access=None):
     """``access`` é como o coletor chegou a este banco no servidor novo; sem ele, o socket sai do processo da unidade."""
     probe = {'postgresql': _probe_postgresql, 'mariadb': _probe_mariadb}[entry['engine']]
     if access is None and entry['unit'] not in DEFAULT_SOCKET_UNITS:
-        socket = listening_socket(ports, main_pid)
-        if socket is None:
+        access = _own_access(ports, main_pid)
+        if access is None:
             return {'status': 'unmeasured', 'reason': 'the local socket of this unit was not found'}
-        access = {'socket': socket, 'host': os.path.dirname(socket), 'port': socket.rsplit('.', 1)[-1]}
-    return probe(ports, access)
+    proof = probe(ports, access)
+    if proof.get('reason') != STATE_QUERY_FAILED:
+        return proof
+    access = access or _own_access(ports, main_pid)
+    if access is None:
+        return proof
+    # Com BindPaths= ou PrivateTmp= o socket só existe no namespace da unidade: vai pela raiz do processo do banco.
+    root = f'/proc/{main_pid}/root'
+    return probe(ports, dict(access, **{key: root + access[key] for key in ('socket', 'host') if key in access}))
 
 
 def prove_units(units, ports, source_settings=None, target_units=None):
@@ -346,8 +366,10 @@ def stop_units(units, ports, journal):
         # Gatilhos param antes da unidade (senão ela sobe de novo) e voltam à máscara da imagem.
         for name in entry['triggered_by']:
             ports.run(['systemctl', 'stop', name])
+        begun = ports.monotonic()
         ports.run(['systemctl', 'stop', unit])
-        state = wait_for(ports, unit, lambda s: s['active'] in ('inactive', 'failed'), STOP_WAIT_SECONDS)
+        state = wait_for(ports, unit, lambda s: s['active'] in ('inactive', 'failed'),
+                         STOP_WAIT_SECONDS - (ports.monotonic() - begun))
         if state['active'] not in ('inactive', 'failed'):
             raise UnitRejected(f"{unit}: did not stop in time ({state['active']})")
         for name in [unit] + entry['triggered_by']:

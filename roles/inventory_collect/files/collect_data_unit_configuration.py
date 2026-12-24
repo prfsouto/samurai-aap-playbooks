@@ -28,6 +28,7 @@ FILE_LIMIT = 256
 BYTES_LIMIT = 1048576
 TOTAL_LIMIT = 4194304
 INCLUDE_DEPTH = 10
+LINK_LIMIT = 40  # o do kernel
 #: Com root, comando só das pastas do sistema, qualquer que seja o PATH da conexão.
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 SYSFS_BLOCK = "/sys/dev/block"
@@ -112,7 +113,7 @@ def physical_disks(device, sysfs=SYSFS_BLOCK):
         names = os.listdir(slaves) if os.path.isdir(slaves) else []
         if names:
             return set().union(*(below(os.path.realpath(os.path.join(slaves, name))) for name in names))
-        return {os.path.dirname(node) if os.path.exists(os.path.join(node, "partition")) else node}
+        return below(os.path.dirname(node)) if os.path.exists(os.path.join(node, "partition")) else {node}
     return below(os.path.realpath(os.path.join(sysfs, device)))
 
 
@@ -120,6 +121,30 @@ def on_system_disk(info, disks_of=physical_disks):
     """The replacement copies the data disks. A volume carved from a disk behind ``/`` stays on the source with it."""
     here, system = ("{}:{}".format(os.major(device), os.minor(device)) for device in (info.st_dev, os.stat("/").st_dev))
     return here == system or bool(disks_of(here) & disks_of(system))
+
+
+def root_of(pid):
+    """The file system as the running database sees it: ``BindPaths=`` gives a folder only to its own service."""
+    return "/proc/{}/root".format(pid)
+
+
+def real_path(path, root):
+    """``realpath`` inside that root, where an absolute link starts again from it."""
+    current, parts, links = "/", path.split("/")[::-1], 0
+    while parts:
+        part = parts.pop()
+        if part in ("", "."):
+            continue
+        step = os.path.dirname(current) if part == ".." else os.path.join(current, part)
+        if os.path.islink(root + step):
+            if links == LINK_LIMIT:
+                raise Unmeasured("too_many_links")
+            links, target = links + 1, os.readlink(root + step)
+            current = "/" if target.startswith("/") else current
+            parts += target.split("/")[::-1]
+        else:
+            current = step
+    return current
 
 
 class Packages:
@@ -453,7 +478,7 @@ def process_settings(engine, pid):
     """The same places from the files the process holds open, for a database that refuses the local access."""
     home = os.path.realpath("/proc/{}/cwd".format(pid))
     if engine == "postgresql":
-        return {"data_directory": home} if os.path.isfile(os.path.join(home, "postmaster.pid")) else {}
+        return {"data_directory": home} if os.path.isfile(root_of(pid) + os.path.join(home, "postmaster.pid")) else {}
     values = {}
     for folder, name in map(os.path.split, open_files(pid)):
         if name == "ibdata1":
@@ -472,7 +497,7 @@ def database_settings(engine, pid, command=run):
     try:
         settings["access"] = local_access(engine, pid)
         rows = query(engine, settings["access"], command)
-        settings["values"] = resolved_settings(engine, rows)
+        settings["values"] = resolved_settings(engine, rows, lambda path: real_path(path, root_of(pid)))
     except (Unmeasured, OSError, KeyError) as exc:
         settings.update(values=process_settings(engine, pid), reason=getattr(exc, "reason", "settings_not_readable"))
     if not settings["values"]:
@@ -491,35 +516,40 @@ def configured_places(engine, rows, found, argv, values):
     return (homes[-1:] or [DATABASE_HOME[engine]]) + others
 
 
-def state_folders(engine, values):
+def state_folders(engine, values, root):
     """Every folder with state of the database, also the ones it reaches by a link inside its data folder."""
+    def reached(paths):
+        return {place for place in (real_path(path, root) for path in paths) if os.path.exists(root + place)}
     if engine == "postgresql":
         base = values["data_directory"]
-        inside = [os.path.join(base, "pg_wal"), os.path.join(base, "pg_xlog")] + glob.glob(os.path.join(base, "pg_tblspc", "*"))
-        return {base} | {os.path.realpath(path) for path in inside if os.path.exists(path)}
+        spaces = [path[len(root):] for path in glob.glob(root + os.path.join(base, "pg_tblspc", "*"))]
+        return {base} | reached([os.path.join(base, "pg_wal"), os.path.join(base, "pg_xlog")] + spaces)
     folders = {value for name, value in values.items() if name != "log_bin"}
     if values.get("log_bin", "off") != "off":
         folders.add(os.path.dirname(values["log_bin"]))
     base = values.get("datadir")
-    entries = [os.path.join(base, name) for name in os.listdir(base)] if base else []
-    return folders | {os.path.realpath(path) for path in entries if os.path.islink(path) and os.path.exists(path)}
+    entries = [os.path.join(base, name) for name in os.listdir(root + base)] if base else []
+    return folders | reached(path for path in entries if os.path.islink(root + path))
 
 
 def database_ties(engine, pid, packages, command=run):
     """(settings, refused, option files, cited paths, places) of a running database: what holds it to this host."""
     settings, rows = database_settings(engine, pid, command)
     values, (argv, environ), found, read, places = settings.get("values", {}), process_facts(pid), [], [], []
+    root = root_of(pid)
     if engine == "mariadb":
         read, places = option_files(argv, environ, command)
         found = options(read, argv)
     links = {link for path in configured_places(engine, rows, found, argv, values) for link in packages.own_links(path)}
-    state = state_folders(engine, values) if values else set()
+    state = state_folders(engine, values, root) if values else set()
     if not rows:  # sem acesso ao banco, a pasta do binlog só aparece na opção
         state |= {os.path.dirname(value) for name, value in found if name == "log_bin" and value.startswith("/")}
     refused = [{"subject": link, "reason": "linked_directory"} for link in links]
     refused += [{"subject": item, "reason": "source_address"} for item in source_addresses(found + rows)]
     refused += [{"subject": path, "reason": "system_disk"} for path in state
-                if os.path.isdir(path) and on_system_disk(os.stat(path))]
+                if os.path.isdir(root + path) and on_system_disk(os.stat(root + path))]
+    if not os.path.isdir(root):
+        raise Unmeasured("process_not_readable")  # o banco terminou no meio: pasta não vista não é pasta em volume
     cited = cited_paths(found, values.get("datadir", DATABASE_HOME[engine]))
     return settings, refused, read, cited + [value for name, value in rows if name in POSTGRESQL_CITED], places
 
