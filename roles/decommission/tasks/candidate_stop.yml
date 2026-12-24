@@ -1,0 +1,31 @@
+---
+- name: "[decommission] Ask AWS for this step of the rollback, or publish what stopped it"
+  tags: [decommission, data_sync]
+  block:
+    - name: "[decommission] Stop the new server or detach its data disks"
+      samurai_aws_candidate_stop:
+        manifest: "{{ samurai_cleanup_cloud_context.manifest }}"
+        region: "{{ region }}"
+        account_id: "{{ samurai_cleanup_cloud_context.account_id }}"
+        instance_id: "{{ old_server.instance_id }}"
+      delegate_to: localhost
+      register: samurai_candidate_stop
+
+    - name: "[decommission] Publish the accepted request"
+      ansible.builtin.set_stats:
+        data:
+          cloud_cleanup: "{{ samurai_candidate_stop.cloud_cleanup }}"
+        aggregate: false
+        per_host: false
+  rescue:
+    - name: "[decommission] Publish what stopped this step"
+      ansible.builtin.set_stats:
+        data:
+          cloud_cleanup_refusal: "{{ ansible_failed_result.msg | default('Candidate stop failed', true) | string | truncate(400, True, '') }}"
+          cloud_cleanup_refusal_code: "{{ ansible_failed_result.code | default('', true) | string }}"
+        aggregate: false
+        per_host: false
+
+    - name: "[decommission] Keep the job failed with that reason"
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg | default('Candidate stop failed', true) }}"
