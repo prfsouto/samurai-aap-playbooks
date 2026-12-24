@@ -38,6 +38,8 @@
             })
           | combine({'samurai_service_unit_owners': inventory_collect_service_unit_owners.stdout | from_json}
                     if inventory_collect_service_unit_owners.stdout is defined else {})
+          | combine({'samurai_service_data_mounts': inventory_collect_service_data_mounts_fact}
+                    if inventory_collect_service_data_mounts_fact is defined else {})
           | combine({'samurai_functional': inventory_collect_functional})
           | combine(
               {'samurai_manual_packages': inventory_collect_manual_packages}

@@ -1,5 +1,5 @@
 ---
-# Leituras fixas que só root enxerga: o comando inteiro está escrito aqui e nada do lançamento entra no argv.
+# Leituras fixas que só root enxerga: o comando inteiro vem deste repositório e nada do lançamento entra no argv.
 # RHEL as faz com root (decisão do dono de 23/12/2026, que amplia a D1); as outras distribuições, com a conta da coleta.
 
 - name: "[inventory_collect] Observe LVM physical volumes (read-only)"
@@ -24,4 +24,19 @@
   register: inventory_collect_lvm_lvs
   changed_when: false
   failed_when: false
+  tags: [inventory_collect, collect]
+
+# Escrita aberta em montagem de dados por unidade ativa (só leitura de /proc). Sem root, ou sem medida dentro do
+# prazo, o fato sai indisponível; nunca vira lista vazia medida. Com root o interpretador é o do sistema, por caminho
+# fixo (RHEL 8 e 9); fora de RHEL, o descoberto no host, com a conta da coleta.
+- name: "[inventory_collect] Measure data-mount writers per running unit (read-only)"
+  ansible.builtin.command:
+    argv:
+      - "{{ '/usr/libexec/platform-python' if (ansible_facts.distribution | default('')) == 'RedHat' else ansible_facts.python.executable }}"
+      - "-c"
+      - "{{ lookup('file', role_path + '/files/collect_service_data_mounts.py') }}"
+  register: inventory_collect_service_data_mounts
+  changed_when: false
+  failed_when: false
+  timeout: 20
   tags: [inventory_collect, collect]

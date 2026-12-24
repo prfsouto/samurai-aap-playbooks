@@ -19,7 +19,7 @@ def read_command(argv):
 def collect(services, manager, read=read_command):
     owners = {}
     active = sorted(name for name, row in services.items()
-                    if row.get("state") == "running" and row.get("status") == "enabled"
+                    if row.get("state") == "running" and row.get("status") in {"enabled", "static", "indirect"}
                     and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service", name))
     for offset in range(0, len(active), 64):
         names = active[offset:offset + 64]
