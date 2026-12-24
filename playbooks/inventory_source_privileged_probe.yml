@@ -4,8 +4,9 @@
 #      desta execução (defesa em profundidade; a autoridade é o REE na promoção);
 #   2. roda a coleta comum de A (inventory_collect.yml, só leitura, com a mesma guarda de entrada antes de
 #      conectar ao alvo), adiando a sonda de uso e a publicação;
-#   3. mede a sonda com ``become`` (única task que executa elevada, somente leitura) e publica o documento.
-# O ``become`` vem do ``apply`` do include por caminho fixo, não de variável: a coleta comum nunca chega aqui.
+#   3. mede a sonda com ``become`` (somente leitura) e publica o documento.
+# O ``become`` vem do ``apply`` do include por caminho fixo, não de variável: a coleta comum nunca chega aqui. Ela
+# só usa root nos comandos fixos de ``collect_root_reads.yml``, em RHEL (decisão do dono de 23/12/2026).
 
 - name: "SamurAI :: source A privileged probe :: refuse inputs outside the survey contract"
   hosts: localhost
@@ -58,7 +59,7 @@
     facts_s3_put_headers: "{{ facts_s3_put_headers_json | from_json }}"
     inventory_collect_package_usage_request: "{{ inventory_collect_package_usage_request_json | from_json }}"
   tasks:
-    - name: "[privileged_probe] Measure package usage with become (read-only probe, the only elevated task)"
+    - name: "[privileged_probe] Measure package usage with become (read-only probe)"
       ansible.builtin.include_role:
         name: inventory_collect
         tasks_from: collect_package_usage

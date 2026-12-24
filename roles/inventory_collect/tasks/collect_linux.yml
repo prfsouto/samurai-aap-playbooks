@@ -684,29 +684,21 @@
 
 # Observação LVM (read-only): todos os LVs de cada VG, montados ou não, com o tipo de segmento,
 # e o VG de cada PV. `pvs` e `lvs` só leem os metadados; nada é ativado nem escrito. O `lsblk`
-# não traz o segmento (snapshot, thin pool, cache, raid), então ele vem daqui.
-- name: "[inventory_collect] Observe LVM physical volumes (read-only)"
-  ansible.builtin.command:
-    argv: [pvs, --reportformat, json, --units, b, --nosuffix, -o, "pv_name,vg_name,pv_uuid"]
-  register: inventory_collect_lvm_pvs
-  changed_when: false
-  failed_when: false
+# não traz o segmento (snapshot, thin pool, cache, raid), então ele vem daqui. Sem root, os dois
+# saem com rc 5 e nenhum volume.
+- name: "[inventory_collect] Take the fixed reads that need root (RHEL)"
+  ansible.builtin.include_tasks:
+    file: collect_root_reads.yml
+    apply:
+      become: true
+      # Conta sem sudo falha antes do comando, onde `failed_when` não alcança, e encerraria a coleta.
+      ignore_errors: true
+  when: (ansible_facts.distribution | default('')) == 'RedHat'
   tags: [inventory_collect, collect]
 
-- name: "[inventory_collect] Observe LVM logical volumes and their segment types (read-only)"
-  ansible.builtin.command:
-    argv:
-      - lvs
-      - --reportformat
-      - json
-      - --units
-      - b
-      - --nosuffix
-      - -o
-      - "vg_name,lv_name,lv_path,lv_uuid,lv_attr,segtype,origin,pool_lv,lv_layout,lv_size"
-  register: inventory_collect_lvm_lvs
-  changed_when: false
-  failed_when: false
+- name: "[inventory_collect] Take the same reads with the collection account (other distributions)"
+  ansible.builtin.include_tasks: collect_root_reads.yml
+  when: (ansible_facts.distribution | default('')) != 'RedHat'
   tags: [inventory_collect, collect]
 
 # Falha de qualquer um dos dois relatórios vira `unavailable`: sem isso o REE leria ausência de LVM
@@ -724,6 +716,23 @@
   vars:
     _iic_lvm_pvs_ok: "{{ (inventory_collect_lvm_pvs.rc | default(1)) == 0 and (inventory_collect_lvm_pvs.stdout | default('') | length) > 0 }}"
     _iic_lvm_lvs_ok: "{{ (inventory_collect_lvm_lvs.rc | default(1)) == 0 and (inventory_collect_lvm_lvs.stdout | default('') | length) > 0 }}"
+  tags: [inventory_collect, collect]
+
+# `refused`: o sudo não deixou o comando começar (sem `rc`, ou com o erro no lugar do módulo).
+- name: "[inventory_collect] Record in the document which fixed reads used root and how each one ended"
+  ansible.builtin.set_fact:
+    ansible_facts: >-
+      {{ ansible_facts | combine({'samurai_root_reads': {
+           'schema_version': 'samurai.root_reads/v1',
+           'root_requested': (ansible_facts.distribution | default('')) == 'RedHat',
+           'reads': {
+             'lvm_physical_volumes': 'refused' if _iic_pvs_refused else
+                                     ('ready' if (inventory_collect_lvm_pvs.rc | default(1)) == 0 else 'failed'),
+             'lvm_logical_volumes': 'refused' if _iic_lvs_refused else
+                                    ('ready' if (inventory_collect_lvm_lvs.rc | default(1)) == 0 else 'failed')}}}) }}
+  vars:
+    _iic_pvs_refused: "{{ inventory_collect_lvm_pvs.rc is not defined or inventory_collect_lvm_pvs.module_stderr is defined }}"
+    _iic_lvs_refused: "{{ inventory_collect_lvm_lvs.rc is not defined or inventory_collect_lvm_lvs.module_stderr is defined }}"
   tags: [inventory_collect, collect]
 
 - name: "[inventory_collect] Observe the running kernel of the bound validation candidate"
