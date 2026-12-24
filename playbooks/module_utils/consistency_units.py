@@ -16,13 +16,14 @@ from pathlib import Path
 UNIT_ACTIONS = frozenset({'start_data_units', 'prove_data_units', 'stop_data_units'})
 MAX_UNITS = 8
 MAX_MOUNTS = 16
-UNIT_PATTERN = re.compile(r'[a-z0-9][a-z0-9@._-]{0,95}\.service')
-DATABASE_ENGINES = {
-    'postgresql.service': 'postgresql',
-    'mariadb.service': 'mariadb',
-    'mysqld.service': 'mariadb',
-    'mysql.service': 'mariadb',
-}
+MAX_TRIGGERS = 4
+ENABLEMENTS = frozenset({'enabled', 'static', 'indirect'})
+UNIT_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._:\\-]{0,254}\.service')
+TRIGGER_PATTERN = re.compile(r'[a-z0-9][a-z0-9@._-]{0,95}\.(socket|timer)')
+# A mesma regra de shared/database_units.py, que o host não alcança: tests/test_rhel_consistency_data_units.py compara.
+DATABASE_UNIT = re.compile(r'(?:(?P<postgresql>postgresql(?:-\d+)?)|(?P<mariadb>mariadb|mysqld?))(?:@[^/]+)?\.service')
+# Só estas atendem no socket padrão do cliente. Unidade versionada ou de instância pode dividir o host com outra.
+DEFAULT_SOCKET_UNITS = frozenset({'postgresql.service', 'mariadb.service', 'mysqld.service', 'mysql.service'})
 # Prazos próprios: o MariaDB declara TimeoutStartUSec=5min; o orçamento de 90 s da ativação não serve.
 START_WAIT_SECONDS = {'postgresql': 300, 'mariadb': 360, 'generic': 120}
 STOP_WAIT_SECONDS = 360
@@ -37,12 +38,18 @@ MARIA_STATE_SQL = 'SELECT @@read_only, @@innodb_read_only'
 MARIA_WRITE_SQL = ('SET SESSION sql_log_bin = 0; START TRANSACTION; '
                    'CREATE TEMPORARY TABLE mysql.samurai_prova_escrita (v INT) ENGINE=InnoDB; '
                    'INSERT INTO mysql.samurai_prova_escrita VALUES (1); ROLLBACK;')
-AUTH_MARKERS = ('peer authentication failed', 'password authentication failed', 'access denied',
-                'permission denied', 'authentication')
+# Só a recusa de autenticação do próprio banco vira "não medido" (mensagens exatas do PostgreSQL e do
+# MariaDB). Permissão negada no sistema de arquivos ou no serviço é falha, nunca "não medido".
+AUTH_MARKERS = ('peer authentication failed', 'password authentication failed', 'access denied for user')
 
 
 class UnitRejected(RuntimeError):
     pass
+
+
+def engine_of(unit):
+    match = DATABASE_UNIT.fullmatch(unit)
+    return match.lastgroup if match else 'generic'
 
 
 def safe_mount(mount):
@@ -57,8 +64,9 @@ def validate_units(units):
     seen = set()
     checked = []
     for entry in units:
-        if not isinstance(entry, dict) or set(entry) != {'unit', 'mount_points'}:
-            raise UnitRejected('Data unit entry must carry only unit and mount_points')
+        if (not isinstance(entry, dict) or not {'unit', 'mount_points'} <= set(entry)
+                or not set(entry) <= {'unit', 'mount_points', 'enablement', 'triggered_by'}):
+            raise UnitRejected('Data unit entry must carry unit and mount_points, and nothing else')
         unit = entry['unit']
         if not isinstance(unit, str) or not UNIT_PATTERN.fullmatch(unit) or unit in seen:
             raise UnitRejected('Data unit name is invalid or repeated')
@@ -66,9 +74,16 @@ def validate_units(units):
         if (not isinstance(mounts, list) or not 0 < len(mounts) <= MAX_MOUNTS
                 or len(set(mounts)) != len(mounts) or not all(safe_mount(m) for m in mounts)):
             raise UnitRejected('Data unit mount points are missing, unsafe or repeated')
+        enablement = entry.get('enablement', 'enabled')
+        if enablement not in ENABLEMENTS:
+            raise UnitRejected('Data unit origin enablement is invalid')
+        triggers = entry.get('triggered_by', [])
+        if (not isinstance(triggers, list) or len(triggers) > MAX_TRIGGERS
+                or not all(isinstance(t, str) and TRIGGER_PATTERN.fullmatch(t) for t in triggers)):
+            raise UnitRejected('Data unit triggers must be socket or timer units')
         seen.add(unit)
-        checked.append({'unit': unit, 'mount_points': list(mounts),
-                        'engine': DATABASE_ENGINES.get(unit, 'generic')})
+        checked.append({'unit': unit, 'mount_points': list(mounts), 'enablement': enablement,
+                        'triggered_by': list(triggers), 'engine': engine_of(unit)})
     return checked
 
 
@@ -147,10 +162,11 @@ def start_units(units, ports, journal):
     for entry in units:
         unit = entry['unit']
         journal.mark(unit, 'starting')
-        for argv in (['systemctl', 'unmask', unit], ['systemctl', 'enable', unit]):
-            rc, _, _ = ports.run(argv)
+        # A habilitação de 'enabled' só vem depois da prova (prove_units); aqui só sai da máscara.
+        for name in [unit] + entry['triggered_by']:
+            rc, _, _ = ports.run(['systemctl', 'unmask', name])
             if rc:
-                raise UnitRejected(f'{unit}: {argv[1]} was not confirmed')
+                raise UnitRejected(f'{name}: unmask was not confirmed')
         ports.run(['systemctl', 'start', unit])
         state = wait_for(ports, unit, lambda s: s['active'] == 'active', START_WAIT_SECONDS[entry['engine']])
         if state['condition'] == 'no':
@@ -172,8 +188,19 @@ def _failure(stderr, reason):
     return {'status': 'failed', 'reason': reason}
 
 
-def _probe_postgresql(ports):
-    base = ['runuser', '-u', 'postgres', '--', 'psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c']
+def listening_socket(ports, main_pid):
+    """Socket local do processo principal da unidade: o padrão do cliente pode ser o de outro banco do host."""
+    rc, out, _ = ports.run(['ss', '-xlHp'])
+    for line in out.splitlines() if rc == 0 else ():
+        fields = line.split()
+        if f'pid={main_pid},' in line and len(fields) > 4 and fields[4].startswith('/') and 'mysqlx' not in fields[4]:
+            return fields[4]
+    return None
+
+
+def _probe_postgresql(ports, socket=None):
+    where = [] if socket is None else ['-h', os.path.dirname(socket), '-p', socket.rsplit('.', 1)[-1]]
+    base = ['runuser', '-u', 'postgres', '--', 'psql', *where, '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c']
     rc, out, err = ports.run(base + [PG_STATE_SQL])
     if rc:
         return _failure(err, 'the state query failed')
@@ -186,17 +213,18 @@ def _probe_postgresql(ports):
             'trace': 'WAL and temporary table catalog'}
 
 
-def _probe_mariadb(ports):
+def _probe_mariadb(ports, socket=None):
+    options = ['--protocol=socket', *([f'--socket={socket}'] if socket else []), '-N', '-B', '-e']
     client = ['mariadb']
-    rc, out, err = ports.run(client + ['--protocol=socket', '-N', '-B', '-e', MARIA_STATE_SQL])
+    rc, out, err = ports.run(client + options + [MARIA_STATE_SQL])
     if rc == 127:
         client = ['mysql']
-        rc, out, err = ports.run(client + ['--protocol=socket', '-N', '-B', '-e', MARIA_STATE_SQL])
+        rc, out, err = ports.run(client + options + [MARIA_STATE_SQL])
     if rc:
         return _failure(err, 'the state query failed')
     if out.split() != ['0', '0']:
         return {'status': 'failed', 'reason': 'the database is read only'}
-    rc, _, err = ports.run(client + ['--protocol=socket', '-N', '-B', '-e', MARIA_WRITE_SQL])
+    rc, _, err = ports.run(client + options + [MARIA_WRITE_SQL])
     if rc:
         return _failure(err, 'the write outside the binary log was not confirmed')
     return {'status': 'verified', 'read': True, 'write': 'rolled_back_outside_binlog', 'read_only': False}
@@ -211,6 +239,16 @@ def _probe_generic(unit, ports):
         if current['active'] != 'active' or current['main_pid'] != first['main_pid']:
             return {'status': 'failed', 'reason': 'the unit stopped or changed process within 10 s'}
     return {'status': 'verified', 'settled_seconds': SETTLE_SECONDS}
+
+
+def _probe_database(entry, ports, main_pid):
+    probe = {'postgresql': _probe_postgresql, 'mariadb': _probe_mariadb}[entry['engine']]
+    if entry['unit'] in DEFAULT_SOCKET_UNITS:
+        return probe(ports)
+    socket = listening_socket(ports, main_pid)
+    if socket is None:
+        return {'status': 'unmeasured', 'reason': 'the local socket of this unit was not found'}
+    return probe(ports, socket)
 
 
 def prove_units(units, ports):
@@ -231,15 +269,22 @@ def prove_units(units, ports):
             volumes.append({'mount': mount, 'status': 'verified'})
         if state['active'] != 'active':
             proof = {'status': 'failed', 'reason': 'the unit is not active'}
-        elif entry['engine'] == 'postgresql':
-            proof = _probe_postgresql(ports)
-        elif entry['engine'] == 'mariadb':
-            proof = _probe_mariadb(ports)
-        else:
+        elif entry['engine'] == 'generic':
             proof = _probe_generic(unit, ports)
-        if any(v['status'] != 'verified' for v in volumes) and proof['status'] == 'verified':
+        else:
+            proof = _probe_database(entry, ports, state['main_pid'])
+        # Volume sem escrita é falha mesmo quando o banco não pôde ser consultado.
+        if any(v['status'] != 'verified' for v in volumes) and proof['status'] != 'failed':
             proof = {'status': 'failed', 'reason': 'the data volume is not writable'}
-        rows.append(_row(entry, active_state=state['active'], volumes=volumes, database=proof))
+        enabled = None
+        if proof['status'] in ('verified', 'unmeasured') and entry['enablement'] == 'enabled':
+            # Depois da prova: a origem tinha a unidade habilitada, então ela volta habilitada em B (reboot).
+            rc, _, _ = ports.run(['systemctl', 'enable', unit])
+            enabled = rc == 0
+            if not enabled:
+                proof = {'status': 'failed', 'reason': 'the unit could not be enabled for the next boot'}
+        rows.append(_row(entry, active_state=state['active'], volumes=volumes, database=proof,
+                         enablement=entry['enablement'], enabled=enabled))
     statuses = {row['database']['status'] for row in rows}
     if 'failed' in statuses:
         state_name = 'UNITS_FAILED'
@@ -256,13 +301,17 @@ def stop_units(units, ports, journal):
     for entry in reversed(units):
         unit = entry['unit']
         journal.mark(unit, 'stopping')
+        # Gatilhos param antes da unidade (senão ela sobe de novo) e voltam à máscara da imagem.
+        for name in entry['triggered_by']:
+            ports.run(['systemctl', 'stop', name])
         ports.run(['systemctl', 'stop', unit])
         state = wait_for(ports, unit, lambda s: s['active'] in ('inactive', 'failed'), STOP_WAIT_SECONDS)
         if state['active'] not in ('inactive', 'failed'):
             raise UnitRejected(f"{unit}: did not stop in time ({state['active']})")
-        rc, _, _ = ports.run(['systemctl', 'mask', unit])
-        if rc:
-            raise UnitRejected(f'{unit}: the mask was not confirmed after the stop')
+        for name in [unit] + entry['triggered_by']:
+            rc, _, _ = ports.run(['systemctl', 'mask', name])
+            if rc:
+                raise UnitRejected(f'{name}: the mask was not confirmed after the stop')
         journal.mark(unit, 'stopped')
         rows.append(_row(entry, active_state=state['active']))
     rows.reverse()
