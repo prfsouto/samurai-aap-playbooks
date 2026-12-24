@@ -1,0 +1,78 @@
+---
+# Destino com LVM, DEPOIS do delta final verificado: ativa o VG copiado e confere o que o plano
+# descreve antes de qualquer montagem. Falha fecha: VG de outro nome, LV a mais ou a menos, ou
+# UUID do filesystem diferente do planejado recusam o volume.
+# Publica o caminho do LV (`data_sync_fs_device`) e a fonte da montagem (`UUID=`), que vai para
+# o fstab: nunca o nome do disco (`/dev/nvme…`), que muda a cada reinício.
+
+- name: "[lvm] Require the planned LVM identity on the guard item"
+  ansible.builtin.assert:
+    that:
+      - (data_sync_guard_item | default({})).filesystem_lvm is mapping
+      - (data_sync_guard_item | default({})).filesystem_uuid | default('') | length > 0
+    fail_msg: >-
+      lvm_identity_missing: {{ data_sync_destination }} is an LVM member, but the plan item does not describe
+      its volume group, logical volume and filesystem UUID (or the item is absent, as on the scalar path).
+      Refusing to guess which logical volume to mount.
+    quiet: true
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Register the destination member in the devices file"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_devices.yml"
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Read the volume group carried by the destination member"
+  ansible.builtin.command:
+    argv: [pvs, --noheadings, -o, vg_name, --, "{{ data_sync_destination }}"]
+  become: true
+  register: lvm_boot_pv
+  changed_when: false
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] List the logical volumes of the group the destination carries"
+  ansible.builtin.command:
+    argv: [lvs, --noheadings, -o, lv_name, --, "{{ data_sync_guard_item.filesystem_lvm.volume_group }}"]
+  become: true
+  register: lvm_boot_lvs
+  changed_when: false
+  tags: [bootstrap, data_sync, lvm]
+
+# Antes de ativar: o PV tem de ser do VG planejado e o VG tem de ter um único LV, o planejado.
+- name: "[lvm] Require exactly the planned logical volume in the planned group"
+  ansible.builtin.set_fact:
+    data_sync_fs_device: >-
+      {{ data_sync_guard_item.filesystem_lvm | samurai_lvm_activation_target(
+           lvm_boot_pv.stdout | default('') | trim,
+           lvm_boot_lvs.stdout | default('')) }}
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Activate the copied volume group"
+  ansible.builtin.command:
+    argv: [vgchange, -ay, --, "{{ data_sync_guard_item.filesystem_lvm.volume_group }}"]
+  become: true
+  changed_when: true
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Read the filesystem UUID of the logical volume"
+  ansible.builtin.command:
+    argv: [blkid, -p, -o, export, --, "{{ data_sync_fs_device }}"]
+  become: true
+  register: lvm_boot_lv_signature
+  changed_when: false
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Take the UUID of the logical volume's filesystem"
+  ansible.builtin.set_fact:
+    data_sync_lv_uuid: >-
+      {{ lvm_boot_lv_signature.stdout | regex_search('(?m)^UUID=(\S+)$', '\1') | default([], true) | first | default('', true) }}
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Require the planned filesystem UUID on the logical volume"
+  ansible.builtin.assert:
+    that:
+      - data_sync_lv_uuid | lower == data_sync_guard_item.filesystem_uuid | lower
+    fail_msg: >-
+      the logical volume {{ data_sync_fs_device }} does not carry the planned filesystem UUID.
+      The copied data is not the volume the plan describes; nothing is mounted.
+    quiet: true
+  tags: [bootstrap, data_sync, lvm]

@@ -1,0 +1,27 @@
+---
+# RHEL 9 com /etc/lvm/devices/system.devices: o LVM só enxerga o PV do disco copiado depois de
+# `lvmdevices --adddev`. A lista nunca é recriada; só o dispositivo do destino é acrescentado,
+# e só se ainda não estiver nela. Sem o arquivo, nada a fazer (LVM sem filtro de dispositivos).
+- name: "[lvm] Read whether the LVM devices file is active"
+  ansible.builtin.stat:
+    path: /etc/lvm/devices/system.devices
+    get_checksum: false
+    get_mime: false
+  register: lvm_devices_file
+  become: true
+  tags: [data_sync, bootstrap, lvm]
+
+- name: "[lvm] Add the destination disk to the devices file, append only"
+  ansible.builtin.shell: |
+    set -eu
+    dest={{ data_sync_destination | quote }}
+    if lvmdevices 2>/dev/null | grep -Fqw -- "$dest"; then
+      exit 0
+    fi
+    lvmdevices --adddev "$dest"
+  args:
+    executable: /bin/bash
+  become: true
+  changed_when: false
+  when: lvm_devices_file.stat.exists | default(false) | bool
+  tags: [data_sync, bootstrap, lvm]

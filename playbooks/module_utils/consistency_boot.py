@@ -12,6 +12,37 @@ class BootFenceRejected(RuntimeError):
     pass
 
 
+def _digits(value):
+    return isinstance(value, str) and value.isdecimal() and len(value) <= 3
+
+
+def fstab_target(source, *, read_only):
+    """Linha alvo do fstab do candidato, a partir da linha original da origem (casada por UUID).
+
+    `source` traz só `fs_mntops`, `fs_freq` e `fs_passno` da origem. Opção que o destino não aceita
+    (a mesma lista que a pausa recusa, `x-systemd.*`) faz a linha voltar a `defaults,nofail`, com o motivo.
+    Sem as opções da origem, devolve `source_options_not_informed` e quem chama mantém o comportamento
+    de antes. `ro` da origem continua `ro`; sem `ro`, rw é o padrão do fstab e não é escrito.
+    """
+    # `nofail` só entra no caminho recusado: ali a opção original foi trocada, e a linha vira um
+    # `defaults` seguro (o disco de dados não segura o boot). Nos demais caminhos, B copia A.
+    base = ['defaults', 'nofail'] + (['ro'] if read_only else [])
+    if not isinstance(source, dict):
+        return {'status': 'source_options_not_informed', 'options': None, 'dump': None, 'pass': None, 'refused': []}
+    mntops = [option for option in str(source.get('fs_mntops') or '').split(',') if option]
+    freq, passno = source.get('fs_freq'), source.get('fs_passno')
+    if not mntops or not _digits(freq) or not _digits(passno):
+        return {'status': 'source_options_not_informed', 'options': None, 'dump': None, 'pass': None, 'refused': []}
+    refused = [option for option in mntops if option.startswith('x-systemd.')]
+    if refused:
+        return {'status': 'defaults_refused', 'options': base, 'dump': int(freq), 'pass': int(passno),
+                'refused': refused}
+    kept = [option for option in mntops if option not in ('ro', 'rw')]
+    if read_only or 'ro' in mntops:
+        kept.append('ro')
+    return {'status': 'applied', 'options': kept, 'dump': int(freq), 'pass': int(passno), 'refused': []}
+
+
 class FstabBootFence:
     def __init__(self, path='/etc/fstab', resolve_uuid=None):
         self.path = Path(path)
@@ -74,20 +105,59 @@ class FstabBootFence:
                    and not set(current[escaped(v['mount_point'])].split()[3].split(',')) & {'rw', 'noauto', 'nofail'}
                    for v in volumes)
 
+    def source_fstab(self, boot_entries, volumes):
+        """Opções da origem por UUID (`fs_mntops`, `fs_freq`, `fs_passno`); None se a pausa não as guardou."""
+        if not isinstance(boot_entries, dict):
+            return None
+        rows = []
+        for volume in volumes:
+            line = boot_entries.get(escaped(volume['mount_point']))
+            if not line:
+                continue
+            fields = line.split()
+            rows.append({'uuid': volume['uuid'],
+                         'fs_mntops': fields[3] if len(fields) > 3 else '',
+                         'fs_freq': fields[4] if len(fields) > 4 else '0',
+                         'fs_passno': fields[5] if len(fields) > 5 else '0'})
+        return rows
+
     def activate(self, volumes):
+        """Ativa o candidato na mesma linha do fstab e devolve o recibo de cada volume.
+
+        Com opções da origem (`source_fstab`), a linha recebe opções, dump e pass da origem para o UUID.
+        Sem elas, mantém o comportamento antigo (ro vira rw). O recibo traz a linha que ficou gravada,
+        conferida por releitura do arquivo.
+        """
         previous = self.capture(volumes)
-        changes = {}
+        changes, receipts = {}, []
         for volume in volumes:
             mount = escaped(volume['mount_point'])
             line = previous[mount]
             if line is None:
                 raise BootFenceRejected('Candidate boot mount is missing')
             fields = line.split()
-            options = [option for option in fields[3].split(',') if option not in ('ro', 'rw')]
+            target = fstab_target(volume.get('source_fstab'), read_only=False)
+            if target['status'] == 'source_options_not_informed':
+                options = [option for option in fields[3].split(',') if option not in ('ro', 'rw')]
+                fields[3] = ','.join(options + ['rw'])
+            else:
+                fields[3] = ','.join(target['options'])
+                fields[4], fields[5] = str(target['dump']), str(target['pass'])
             fields[0] = 'UUID=' + volume['uuid']
-            fields[3] = ','.join(options + ['rw'])
             changes[mount] = ' '.join(fields)
+            receipts.append({'uuid': volume['uuid'], 'mount_point': volume['mount_point'],
+                             'status': target['status'], 'refused': target['refused'],
+                             'options': fields[3], 'dump': fields[4], 'pass': fields[5],
+                             'line': changes[mount]})
         self._replace(changes)
+        current = {}
+        for line in self.path.read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and not line.lstrip().startswith('#'):
+                current[fields[1]] = line
+        for receipt in receipts:
+            receipt['line_verified'] = current.get(escaped(receipt['mount_point'])) == receipt['line']
+        return receipts
 
     def restore(self, original):
         self._replace(original)
