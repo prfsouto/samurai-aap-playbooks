@@ -682,6 +682,18 @@
   tags: [inventory_collect, collect]
 
 
+# Banco no ar, ou que não está desabilitado. O nome que outra unidade só cita sai como "not-found". É pré-filtro: quem
+# diz o que é banco e o que sobe no boot é o coletor.
+- name: "[inventory_collect] Name the databases that may be in use on this server"
+  ansible.builtin.set_fact:
+    inventory_collect_databases: >-
+      {{ (_iic_named | selectattr('value.state', 'equalto', 'running') | map(attribute='key') | list)
+         | union(_iic_named | rejectattr('value.status', 'in', ['disabled', 'masked', 'alias', 'not-found'])
+                 | map(attribute='key') | list) | sort }}
+  vars:
+    _iic_named: "{{ ansible_facts.services | default({}) | dict2items | selectattr('key', 'match', '(postgresql|mariadb|mysql)') | list }}"
+  tags: [inventory_collect, collect]
+
 # Observação LVM (read-only): todos os LVs de cada VG, montados ou não, com o tipo de segmento,
 # e o VG de cada PV. `pvs` e `lvs` só leem os metadados; nada é ativado nem escrito. O `lsblk`
 # não traz o segmento (snapshot, thin pool, cache, raid), então ele vem daqui. Sem root, os dois
@@ -717,6 +729,22 @@
   when: (ansible_facts.service_mgr | default('')) == 'systemd'
   tags: [inventory_collect, collect]
 
+- name: "[inventory_collect] Record the own configuration of the databases, unavailable when it did not measure"
+  ansible.builtin.set_fact:
+    inventory_collect_data_unit_configuration_fact: >-
+      {{ {'databases': inventory_collect_databases}
+         | combine((inventory_collect_data_unit_configuration.stdout | trim | from_json)
+                   if ((inventory_collect_data_unit_configuration.rc | default(1)) == 0
+                       and (inventory_collect_data_unit_configuration.stdout | default('') | trim) is match('^\{.*\}$'))
+                   else {'status': 'unavailable', 'reason': 'root_refused' if _iic_unit_files_refused else 'collector_failed'}) }}
+  vars:
+    _iic_unit_files_refused: >-
+      {{ (inventory_collect_data_unit_configuration.rc is not defined
+          and inventory_collect_data_unit_configuration.timedout is not defined)
+         or inventory_collect_data_unit_configuration.module_stderr is defined }}
+  when: not (inventory_collect_data_unit_configuration.skipped | default(false) | bool)
+  tags: [inventory_collect, collect]
+
 # Falha de qualquer um dos dois relatórios vira `unavailable`: sem isso o REE leria ausência de LVM
 # onde a coleta simplesmente não conseguiu ver.
 - name: "[inventory_collect] Publish the LVM observation (unavailable when either report fails)"
@@ -747,12 +775,18 @@
              'lvm_logical_volumes': 'refused' if _iic_lvs_refused else
                                     ('ready' if (inventory_collect_lvm_lvs.rc | default(1)) == 0 else 'failed'),
              'service_data_mounts': 'refused' if _iic_mounts_reason == 'root_refused' else
-                                    ('ready' if _iic_mounts_status == 'observed' else 'failed')}}}) }}
+                                    ('ready' if _iic_mounts_status == 'observed' else 'failed')}
+             | combine({'data_unit_configuration': 'refused' if _iic_unit_files_reason == 'root_refused' else
+                                                   ('ready' if _iic_unit_files_status == 'observed' else 'failed')}
+                       if inventory_collect_data_unit_configuration_fact is defined else {})}}) }}
   vars:
     _iic_pvs_refused: "{{ inventory_collect_lvm_pvs.rc is not defined or inventory_collect_lvm_pvs.module_stderr is defined }}"
     _iic_lvs_refused: "{{ inventory_collect_lvm_lvs.rc is not defined or inventory_collect_lvm_lvs.module_stderr is defined }}"
     _iic_mounts_status: "{{ (inventory_collect_service_data_mounts_fact | default({})).status | default('') }}"
     _iic_mounts_reason: "{{ (inventory_collect_service_data_mounts_fact | default({})).reason | default('') }}"
+    # Sem banco em uso a leitura não roda e não entra na lista: a ingestão só conhece ready, refused e failed.
+    _iic_unit_files_status: "{{ (inventory_collect_data_unit_configuration_fact | default({})).status | default('') }}"
+    _iic_unit_files_reason: "{{ (inventory_collect_data_unit_configuration_fact | default({})).reason | default('') }}"
   tags: [inventory_collect, collect]
 
 - name: "[inventory_collect] Observe the running kernel of the bound validation candidate"

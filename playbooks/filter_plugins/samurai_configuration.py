@@ -1,11 +1,41 @@
-"""Build the configuration receipt from B's read-back. Pure: no file content leaves this function."""
+"""Plan the configuration apply and build its receipt from B's read-back. Pure: no file content leaves here."""
+import posixpath
+import re
+
 from ansible.errors import AnsibleFilterError
 
 RECEIPT_SCHEMA = "samurai.configuration_receipt/v1"
+HTTP_UNITS = ("httpd.service", "nginx.service")
+DATA_UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,245}\.service")
+#: Igual a ``shared/database_units.py``, a lista única: o filtro roda no controlador do AAP, sem o pacote.
+DATABASE_UNIT = re.compile(r"(?:(?P<postgresql>postgresql(?:-\d+)?)|(?P<mariadb>mariadb|mysqld?))(?:@[^/]+)?\.service")
+DATABASE_FOLDERS = {"mariadb": ("/etc/my.cnf.d",), "postgresql": ("/etc/sysconfig/pgsql",)}
 
 
 class ConfigurationError(AnsibleFilterError):
     pass
+
+
+def carries(unit, path):
+    """Same folders the source was read from: option files of the database and drop-ins of its unit."""
+    database = DATABASE_UNIT.fullmatch(unit) if DATA_UNIT.fullmatch(unit) else None
+    if database is None or posixpath.normpath(path) != path:
+        return False
+    names = (unit, unit.split("@", 1)[0] + "@.service") if "@" in unit else (unit,)
+    folders = DATABASE_FOLDERS[database.lastgroup] + tuple("/etc/systemd/system/%s.d" % name for name in names)
+    return posixpath.dirname(path) in folders or (database.lastgroup == "mariadb" and path == "/etc/my.cnf")
+
+
+def samurai_configuration_plan(record):
+    """HTTP units are checked and restarted here. A database stays stopped: it reads its files on its first start."""
+    data = [item for item in record["files"] if item["unit"] not in HTTP_UNITS]
+    return {
+        "http_units": sorted({item["unit"] for item in record["files"]} & set(HTTP_UNITS)),
+        "data_units": sorted({item["unit"] for item in data}),
+        "folders": sorted({posixpath.dirname(item["path"]) for item in data} - {"/etc"}),
+        "drop_ins": any(item["path"].startswith("/etc/systemd/system/") for item in data),
+        "outside": sorted(item["path"] for item in data if not carries(item["unit"], item["path"])),
+    }
 
 
 def _selinux_note(source, target):
@@ -60,4 +90,5 @@ def samurai_configuration_receipt(record, reread, selinux, observation, organiza
 
 class FilterModule(object):
     def filters(self):
-        return {"samurai_configuration_receipt": samurai_configuration_receipt}
+        return {"samurai_configuration_plan": samurai_configuration_plan,
+                "samurai_configuration_receipt": samurai_configuration_receipt}

@@ -27,13 +27,19 @@
       source_instance_id: "{{ samurai_source_instance_id }}"
     follow_redirects: none
     validate_certs: true
-    status_code: [200, 425]
+    status_code: [200, 409, 425]
     timeout: 120
   register: campaign_configuration_source
   until: campaign_configuration_source.status | default(0) | int != 425
   retries: 30
   delay: 2
   no_log: true
+
+# A recusa traz o arquivo e o que fazer, nunca o conteúdo; sem isto o motivo sumia no no_log da leitura.
+- name: Stop with the reason when the source refused the configuration read
+  ansible.builtin.fail:
+    msg: "{{ (campaign_configuration_source.json | default({}, true)).detail | default('Configuration is unavailable on the source') }}"
+  when: campaign_configuration_source.status | int == 409
 
 - name: Keep the configuration record in memory only for the apply step
   ansible.builtin.set_fact:

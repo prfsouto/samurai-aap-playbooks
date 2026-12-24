@@ -102,9 +102,24 @@
               - samurai_consistency_command.scope.execution_id | int > 0
               - samurai_consistency_command.scope.generation | int > 0
               - samurai_consistency_command.parameters.volumes | length > 0
+        # O mesmo coletor que mediu A no inventário: a prova compara onde o banco guarda o estado nos dois servidores.
+        - name: Measure where the databases of the new server keep their state
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_python_interpreter }}"
+              - -c
+              - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/collect_data_unit_configuration.py') }}"
+            stdin: "{{ {'units': samurai_consistency_command.parameters.units | map(attribute='unit') | list, 'only_settings': true} | to_json }}"
+          register: samurai_target_units
+          changed_when: false
+          failed_when: false
+          when:
+            - samurai_consistency_command.scope.action == 'prove_data_units'
+            - samurai_consistency_command.parameters.source_settings is defined
         - name: Apply source fencing and observe its result
           samurai_consistency:
             command: "{{ samurai_consistency_command }}"
+            target_units: "{{ (samurai_target_units.stdout | from_json).units | default({}) if samurai_target_units.rc | default(1) == 0 else {} }}"
           register: consistency_result
           when: samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
         - name: Publish measured source consistency

@@ -64,7 +64,8 @@ def run_unit_action(module, command):
         if action == 'start_data_units':
             state, rows = 'UNITS_RUNNING', start_units(units, ports, diary)
         elif action == 'prove_data_units':
-            state, rows = prove_units(units, ports)
+            state, rows = prove_units(units, ports, command['parameters'].get('source_settings'),
+                                      module.params['target_units'])
         else:
             state, rows = 'UNITS_STOPPED', stop_units(units, ports, diary)
         boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -148,7 +149,8 @@ def resolve_boot_uuid(module, source):
 
 
 def main():
-    module = AnsibleModule(argument_spec=dict(command=dict(type='dict', required=True)), supports_check_mode=False)
+    module = AnsibleModule(argument_spec=dict(command=dict(type='dict', required=True),
+                                              target_units=dict(type='dict')), supports_check_mode=False)
     if os.geteuid() != 0:
         module.fail_json(msg='Filesystem fencing requires governed privilege escalation')
     if module.params['command'].get('scope', {}).get('action') in UNIT_ACTIONS:

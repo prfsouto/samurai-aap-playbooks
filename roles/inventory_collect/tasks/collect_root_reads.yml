@@ -40,3 +40,21 @@
   failed_when: false
   timeout: 20
   tags: [inventory_collect, collect]
+
+# Arquivos próprios dos bancos em uso e onde cada um guarda o estado. Só caminho, hash e metadado: o conteúdo pode ter
+# senha e não sai do servidor.
+- name: "[inventory_collect] Measure the own configuration of the databases in use (read-only)"
+  ansible.builtin.command:
+    argv:
+      - /usr/libexec/platform-python
+      - "-c"
+      - "{{ lookup('file', role_path + '/files/collect_data_unit_configuration.py') }}"
+    stdin: "{{ inventory_collect_service_data_mounts.stdout | default('{}', true) | string }}"
+  register: inventory_collect_data_unit_configuration
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when:
+    - (ansible_facts.distribution | default('')) == 'RedHat'
+    - inventory_collect_databases | default([]) | length > 0
+  tags: [inventory_collect, collect]
