@@ -89,6 +89,13 @@
     data_sync_item_volume_id: "{{ data_sync_item.source_volume_stable_id }}"
   tags: [data_sync]
 
+- name: "[data_sync] Prepare an LVM destination before any write into it"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_precopy.yml"
+  when:
+    - not (samurai_candidate_windows | default(false) | bool)
+    - data_sync_item.filesystem_lvm is mapping
+  tags: [data_sync, guard]
+
 - name: "[data_sync] Prepare the Linux destination for final delta"
   ansible.builtin.include_tasks: final_delta_destination.yml
   when: data_sync_item_stage == 'final' and not (samurai_candidate_windows | default(false) | bool)

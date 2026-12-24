@@ -96,7 +96,7 @@ class FilesystemFence:
             for volume in mounts:
                 self.filesystem.make_writable(volume['mount_point'])
                 self.filesystem.confirm_writable(volume['mount_point'])
-            self.filesystem.boot.activate(mounts)
+            record['fstab_receipt'] = self.filesystem.boot.activate(mounts)
             record['state'] = 'CANDIDATE_WRITABLE'
             self.store.write(record)
             return self.evidence(record)
@@ -364,10 +364,15 @@ class FilesystemFence:
         self.store.write(record)
         return self.evidence(record)
 
-    @staticmethod
-    def evidence(record):
+    def evidence(self, record):
         result = {key: record[key] for key in ('scope', 'boot_id', 'state', 'frozen', 'acquired_at')}
         result['protection'] = record.get('protection')
+        # Só fs_mntops, fs_freq e fs_passno por UUID: a origem mostra as opções que o candidato precisa.
+        source_fstab = getattr(getattr(self.filesystem, 'boot', None), 'source_fstab', None)
+        if source_fstab is not None and isinstance(record.get('boot_entries'), dict):
+            result['source_fstab'] = source_fstab(record['boot_entries'], record.get('volumes') or [])
+        if record.get('fstab_receipt') is not None:
+            result['fstab_receipt'] = record['fstab_receipt']
         return result
 
 

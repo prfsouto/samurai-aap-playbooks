@@ -1,0 +1,150 @@
+---
+# Destino com filesystem em LVM, ANTES de qualquer escrita nele (carga inicial e delta final).
+# Só o disco de destino é tocado. A decisão é do filtro `samurai_lvm_precopy_action`:
+#   create      disco em branco; o VG planejado não existe em B
+#   deactivate  o PV do disco já é o VG planejado (delta final): desmonta o LV e desativa o VG
+#   (recusa)    assinatura estranha no disco, VG de mesmo nome em B ou PV de outro VG
+# O LVM não enxerga o disco de dados enquanto o engine escreve: o disco sai do arquivo de dispositivos
+# (`lvmdevices --deldev`) logo antes da escrita, e volta depois do delta final (lvm_destination_activate.yml).
+# Sem o arquivo (RHEL 8 ou imagem sem LVM), a recusa é nomeada; a configuração global do lvm.conf não é tocada.
+
+- name: "[lvm] Read the destination signature before any copy"
+  ansible.builtin.command:
+    argv: [blkid, -p, -o, value, -s, TYPE, --, "{{ data_sync_destination }}"]
+  become: true
+  register: lvm_dest_signature
+  changed_when: false
+  failed_when: false
+  tags: [data_sync, lvm]
+
+# RHEL 8 não tem `lvmdevices`: sem o arquivo de dispositivos o disco não sai da visão do LVM. Recusa
+# nomeada em vez de caminho improvisado; o VG de sistema não é alterado.
+- name: "[lvm] Require the LVM devices file tool (RHEL 9 or later)"
+  ansible.builtin.command:
+    argv: [sh, -c, "command -v lvmdevices"]
+  become: true
+  register: lvm_devices_tool
+  changed_when: false
+  failed_when: false
+  tags: [data_sync, lvm]
+
+- name: "[lvm] Refuse a guest without the LVM devices file, by name"
+  ansible.builtin.assert:
+    that:
+      - lvm_devices_tool.rc == 0
+    fail_msg: >-
+      lvm_devices_file_unavailable: this guest has no lvmdevices tool, so the copied disk
+      cannot be kept out of the LVM view during the copy. Refusing instead of changing the
+      system volume group or lvm.conf.
+    quiet: true
+  tags: [data_sync, lvm]
+
+# Arquivo de dispositivos ausente (medição 0: imagem RHEL da AWS sem LVM no disco de sistema).
+# Com PV de sistema, cada um entra com `lvmdevices --adddev`. Sem PV de sistema, cria o arquivo vazio
+# (root, 0600), como na medição 6: o LVM exclui o disco de dados e nada é ativado.
+# Um arquivo incompleto esconderia o VG do sistema no próximo boot. Por isso qualquer falha apaga o arquivo
+# que esta execução criou, e todo PV em uso (com LV ativo por cima) precisa constar nele, inclusive quando o
+# arquivo já existia. Arquivo existente não é alterado: se faltar PV em uso, o estágio para com o motivo.
+- name: "[lvm] Create the devices file from the PVs this guest uses today, leaving the data disk out"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    dest={{ data_sync_destination | quote }}
+    f=/etc/lvm/devices/system.devices
+    if [ ! -f "$f" ]; then
+      [ -d /etc/lvm/devices ] || install -d -m 0700 /etc/lvm/devices
+      trap 'rc=$?; [ "$rc" -eq 0 ] || rm -f -- "$f"' EXIT
+      members=$(pvs --noheadings -o pv_name) || { echo "lvm_system_members_unreadable" >&2; exit 5; }
+      for pv in $members; do
+        [ "$pv" = "$dest" ] && continue
+        lvmdevices --adddev "$pv" || { echo "lvm_devices_adddev_failed: $pv" >&2; exit 5; }
+      done
+      [ -f "$f" ] || install -m 0600 /dev/null "$f"
+    fi
+    listed=$(lvmdevices 2>/dev/null || true)
+    in_guest=$(lsblk -rnpo NAME,FSTYPE | awk '$2 == "LVM2_member" {print $1}' | sort -u)
+    for pv in $in_guest; do
+      [ "$pv" = "$dest" ] && continue
+      [ -n "$(ls -A "/sys/class/block/${pv##*/}/holders")" ] || continue
+      grep -Fqw -- "$pv" <<<"$listed" || { echo "lvm_devices_file_incomplete: $pv" >&2; exit 6; }
+    done
+  args:
+    executable: /bin/bash
+  become: true
+  changed_when: false
+  tags: [data_sync, lvm]
+
+# O disco de dados NÃO entra no arquivo de dispositivos antes do delta final. Para ler o VG do PV, a
+# consulta ignora o arquivo (`use_devicesfile = 0`), que é só leitura de metadados.
+- name: "[lvm] Read the volume group carried by the destination member, without adding it to the devices file"
+  ansible.builtin.command:
+    argv: [pvs, --config, "devices { use_devicesfile = 0 }", --noheadings, -o, vg_name, --, "{{ data_sync_destination }}"]
+  become: true
+  register: lvm_dest_pv
+  changed_when: false
+  failed_when: false
+  when: (lvm_dest_signature.stdout | default('') | trim) == 'LVM2_member'
+  tags: [data_sync, lvm]
+
+- name: "[lvm] List the volume groups this guest already sees"
+  ansible.builtin.command:
+    argv: [vgs, --noheadings, -o, vg_name]
+  become: true
+  register: lvm_visible_vgs
+  changed_when: false
+  failed_when: false
+  tags: [data_sync, lvm]
+
+- name: "[lvm] Decide how the destination's LVM is treated, refusing what is not ours"
+  ansible.builtin.set_fact:
+    lvm_precopy_action: >-
+      {{ data_sync_item.filesystem_lvm | samurai_lvm_precopy_action(
+           lvm_dest_signature.stdout | default('') | trim,
+           lvm_dest_pv.stdout | default('') | trim,
+           lvm_visible_vgs.stdout_lines | default([])) }}
+  tags: [data_sync, lvm]
+
+- name: "[lvm] Unmount the planned logical volume before its group is deactivated"
+  ansible.builtin.shell: |
+    set -eu
+    lv="/dev/{{ data_sync_item.filesystem_lvm.volume_group }}/{{ data_sync_item.filesystem_lvm.logical_volume }}"
+    findmnt -rn -o TARGET -S "$lv" 2>/dev/null | while read -r target; do
+      umount -- "$target"
+    done
+  args:
+    executable: /bin/bash
+  become: true
+  changed_when: false
+  when: lvm_precopy_action == 'deactivate'
+  tags: [data_sync, lvm]
+
+# Se o VG já não está ativo e invisível (disco fora do arquivo), não há o que desativar: só age quando o
+# nó do LV existe ou o VG aparece na lista visível. Falha desta etapa para o estágio.
+- name: "[lvm] Deactivate the copied volume group before the write, when it is active"
+  ansible.builtin.shell: |
+    set -eu
+    vg="{{ data_sync_item.filesystem_lvm.volume_group }}"
+    lv="/dev/$vg/{{ data_sync_item.filesystem_lvm.logical_volume }}"
+    if [ -e "$lv" ] || vgs --noheadings -o vg_name 2>/dev/null | awk '{print $1}' | grep -qx -- "$vg"; then
+      vgchange -an -- "$vg"
+    fi
+  args:
+    executable: /bin/bash
+  become: true
+  changed_when: false
+  when: lvm_precopy_action == 'deactivate'
+  tags: [data_sync, lvm]
+
+# Falha aqui para o estágio: escrever com o disco ainda no arquivo de dispositivos deixa o LVM ver o PV
+# enquanto o engine grava. Sem `ignore_errors`.
+- name: "[lvm] Remove the destination disk from the devices file right before the write"
+  ansible.builtin.shell: |
+    set -eu
+    dest={{ data_sync_destination | quote }}
+    if lvmdevices 2>/dev/null | grep -Fqw -- "$dest"; then
+      lvmdevices --deldev "$dest"
+    fi
+  args:
+    executable: /bin/bash
+  become: true
+  changed_when: false
+  tags: [data_sync, lvm]

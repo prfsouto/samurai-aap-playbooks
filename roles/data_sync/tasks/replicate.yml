@@ -165,6 +165,27 @@
         quiet: true
       tags: [data_sync, guard]
 
+    # O caminho escalar não passa pela pré-cópia LVM (lvm_destination_precopy.yml). Um destino que já
+    # carrega LVM nesse caminho seria escrito com o VG possivelmente ativo: recusa nomeada, antes da escrita.
+    - name: "[data_sync] Refuse LVM on the scalar path, by name, before any write"
+      ansible.builtin.command:
+        argv: [blkid, -p, -o, value, -s, TYPE, --, "{{ data_sync_destination }}"]
+      become: "{{ data_sync_become | bool }}"
+      register: data_sync_scalar_signature
+      changed_when: false
+      failed_when: false
+      tags: [data_sync, guard]
+
+    - name: "[data_sync] Require no LVM member on the scalar path"
+      ansible.builtin.assert:
+        that:
+          - (data_sync_scalar_signature.stdout | default('') | trim) != 'LVM2_member'
+        fail_msg: >-
+          lvm_scalar_path_unsupported: {{ data_sync_destination }} is an LVM member. The scalar path has no
+          volume-group plan, so it refuses instead of writing under an active group. Use data_sync_items.
+        quiet: true
+      tags: [data_sync, guard]
+
     - name: "[data_sync] Ensure the journal directory exists and survives the run"
       ansible.builtin.file:
         path: "{{ data_sync_journal_dir }}"

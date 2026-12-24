@@ -1,4 +1,5 @@
 """Match provider volume identities to read-only lsblk observations."""
+import re
 from ipaddress import ip_address
 from pathlib import PurePosixPath
 from uuid import UUID
@@ -6,6 +7,51 @@ from uuid import UUID
 
 class StorageObservationError(ValueError):
     pass
+
+
+_LVM_NAME = re.compile(r"[A-Za-z0-9+_.][A-Za-z0-9+_.-]*")
+
+
+def _lvm_name(value, label):
+    if not isinstance(value, str) or not _LVM_NAME.fullmatch(value) or value in {".", ".."}:
+        raise StorageObservationError("LVM " + label + " name is missing or not a plain name")
+    return value
+
+
+def lvm_precopy_action(lvm, filesystem_signature, pv_volume_group, visible_volume_groups):
+    """Antes de copiar para o destino: criar (disco em branco) ou desativar o VG que já é dele.
+
+    Disco com assinatura que não é LVM2_member é recusado: a cópia não sobrescreve dado vivo.
+    VG de mesmo nome já visível no convidado é recusado: a cópia não renomeia VG.
+    """
+    volume_group = _lvm_name((lvm or {}).get("volume_group"), "volume group")
+    _lvm_name((lvm or {}).get("logical_volume"), "logical volume")
+    signature = (filesystem_signature or "").strip()
+    if signature == "LVM2_member":
+        if not (pv_volume_group or "").strip():
+            raise StorageObservationError("Destination LVM member has no readable volume group")
+        if pv_volume_group.strip() != volume_group:
+            raise StorageObservationError("Destination holds volume group " + pv_volume_group.strip()
+                                          + ", not the planned " + volume_group)
+        return "deactivate"
+    if signature:
+        raise StorageObservationError("Destination already has a filesystem signature; the copy refuses to overwrite it")
+    if volume_group in {str(name).strip() for name in visible_volume_groups or []}:
+        raise StorageObservationError("Volume group " + volume_group
+                                      + " already exists on this guest; the copy does not rename it")
+    return "create"
+
+
+def lvm_activation_target(lvm, pv_volume_group, logical_volumes_output):
+    """Depois da cópia: o VG do disco é o planejado e tem um único LV, o planejado."""
+    volume_group = _lvm_name((lvm or {}).get("volume_group"), "volume group")
+    logical_volume = _lvm_name((lvm or {}).get("logical_volume"), "logical volume")
+    if (pv_volume_group or "").strip() != volume_group:
+        raise StorageObservationError("Destination PV does not belong to the planned volume group")
+    names = [line.strip() for line in str(logical_volumes_output or "").splitlines() if line.strip()]
+    if names != [logical_volume]:
+        raise StorageObservationError("Volume group must hold exactly the one planned logical volume")
+    return "/dev/" + volume_group + "/" + logical_volume
 
 
 def _identity(value):
@@ -228,6 +274,20 @@ def candidate_address(address, source_addresses):
     return str(target)
 
 
+def fstab_target_for_candidate(source, read_only=True):
+    """A mesma regra de linha alvo da fence de B (module_utils/consistency_boot.py), para o guard e a releitura.
+
+    Carregada pelo caminho do próprio repositório: uma única implementação decide a linha do fstab.
+    """
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    path = PurePosixPath(__file__).parent.parent / "module_utils" / "consistency_boot.py"
+    spec = spec_from_file_location("consistency_boot_shared", str(path))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.fstab_target(source, read_only=bool(read_only))
+
+
 class FilterModule:
     def filters(self):
         return {"samurai_observe_destinations": observe_destinations,
@@ -235,4 +295,7 @@ class FilterModule:
                 "samurai_require_unmounted": require_unmounted,
                 "samurai_destination_device": destination_device,
                 "samurai_destination_needs_unmount": destination_needs_unmount,
-                "samurai_candidate_address": candidate_address}
+                "samurai_candidate_address": candidate_address,
+                "samurai_lvm_precopy_action": lvm_precopy_action,
+                "samurai_lvm_activation_target": lvm_activation_target,
+                "samurai_fstab_target": fstab_target_for_candidate}

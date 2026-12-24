@@ -75,6 +75,71 @@
       ansible.builtin.set_fact:
         campaign_data_sync_destination_reread_results: []
 
+    # D48: a linha do fstab que o candidato vai usar, lida por UUID, confere com a linha alvo
+    # que a origem determinou (opções, dump e pass). Só leitura.
+    - name: "[destination_reread] Read the fstab line of each FINAL volume by UUID (read-only)"
+      ansible.builtin.shell: |
+        set -uo pipefail
+        awk -v key="UUID=$FS_UUID" '$1 == key { print; exit }' /etc/fstab
+      args:
+        executable: /bin/bash
+      environment:
+        FS_UUID: "{{ item.filesystem_uuid | default('') }}"
+      loop: "{{ data_sync_items }}"
+      loop_control:
+        label: "{{ item.source_volume_stable_id | default('?') }}"
+      register: data_sync_fstab_reread_lines
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: "[destination_reread] Start the fstab readback list empty, in plan order"
+      ansible.builtin.set_fact:
+        campaign_data_sync_fstab_rereads: []
+
+    - name: "[destination_reread] Compare each candidate fstab line with the planned line"
+      ansible.builtin.set_fact:
+        campaign_data_sync_fstab_rereads: "{{ campaign_data_sync_fstab_rereads + [readback] }}"
+      loop: "{{ data_sync_items }}"
+      loop_control:
+        index_var: item_index
+        label: "{{ item.source_volume_stable_id | default('?') }}"
+      vars:
+        planned: "{{ item.source_fstab | default(none) | samurai_fstab_target(true) }}"
+        line: "{{ data_sync_fstab_reread_lines.results[item_index].stdout | default('') }}"
+        line_fields: "{{ line.split() }}"
+        readback:
+          source_volume_stable_id: "{{ item.source_volume_stable_id }}"
+          destination_volume_stable_id: "{{ item.destination_volume_stable_id | default('') }}"
+          uuid: "{{ item.filesystem_uuid | default('') }}"
+          planned_status: "{{ planned.status }}"
+          line: "{{ line }}"
+          matches: >-
+            {{ (planned.status not in ['applied', 'defaults_refused'])
+               or (line_fields | length >= 6
+                   and line_fields[3] == (planned.options | join(','))
+                   and line_fields[4] == (planned.dump | string)
+                   and line_fields[5] == (planned.pass | string)) }}
+
+    - name: "[destination_reread] Publish the fstab readback with the volume receipts"
+      ansible.builtin.set_stats:
+        data:
+          data_sync_fstab_rereads: "{{ campaign_data_sync_fstab_rereads }}"
+
+    # Fecha por padrão: uma linha de fstab diferente da planejada faria o candidato montar errado no
+    # próximo reinício. A divergência para o estágio com a lista de volumes que não conferem.
+    - name: "[destination_reread] Refuse a candidate whose fstab line differs from the planned line"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (campaign_data_sync_fstab_rereads | map(attribute='matches') | map('string') | map('lower')
+             | select('equalto', 'false') | list | length) == 0
+        fail_msg: >-
+          the fstab line the candidate will boot from differs from the planned line for:
+          {{ campaign_data_sync_fstab_rereads | selectattr('matches', 'equalto', 'False') | map(attribute='uuid') | list }}.
+          Refusing before commit: a wrong fstab line mounts the wrong filesystem at the next reboot.
+        quiet: true
+
     - name: "[destination_reread] Read and list each FINAL volume through a private read-only mount"
       block:
         # Montagem privada de leitura. Se o guard já montou o volume, faz bind somente-leitura dessa
@@ -105,7 +170,8 @@
           args:
             executable: /bin/bash
           environment:
-            DEVICE: "{{ data_sync_destination_reread_devices_by_volume[item_index] }}"
+            # Com LVM, o filesystem é do LV: a releitura lê o LV ativado, nunca o disco (PV).
+            DEVICE: "{{ ('/dev/' ~ item.filesystem_lvm.volume_group ~ '/' ~ item.filesystem_lvm.logical_volume) if (item.filesystem_lvm is mapping) else data_sync_destination_reread_devices_by_volume[item_index] }}"
           loop: "{{ data_sync_items }}"
           loop_control:
             index_var: item_index

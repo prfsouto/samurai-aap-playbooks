@@ -75,9 +75,32 @@
 # recém-replicado, e ninguém perceberia até alguém procurar o dado.
 # ============================================================================
 
-- name: "[bootstrap] Read the filesystem signature of the replicated volume"
+# Disco com LVM (membro LVM2) não tem filesystem próprio: o filesystem é do LV. O guard ativa
+# o VG copiado, confere VG, LV e UUID do plano e passa a tratar o LV como o volume de dados.
+# Disco sem LVM segue exatamente o caminho de antes.
+- name: "[bootstrap] Read the signature of the replicated disk"
   ansible.builtin.command:
     argv: ["blkid", "-p", "-o", "export", "{{ data_sync_destination }}"]
+  become: true
+  register: data_disk_signature
+  changed_when: false
+  failed_when: false
+  tags: [bootstrap, data_sync]
+
+- name: "[bootstrap] Default the filesystem device to the disk itself"
+  ansible.builtin.set_fact:
+    data_sync_fs_device: "{{ data_sync_destination }}"
+    data_sync_mount_src: "{{ data_sync_destination }}"
+  tags: [bootstrap, data_sync]
+
+- name: "[bootstrap] Activate the copied volume group when the disk is an LVM member"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_activate.yml"
+  when: "'TYPE=LVM2_member' in (data_disk_signature.stdout_lines | default([]))"
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[bootstrap] Read the filesystem signature of the replicated volume"
+  ansible.builtin.command:
+    argv: ["blkid", "-p", "-o", "export", "{{ data_sync_fs_device }}"]
   become: true
   register: data_volume_signature
   changed_when: false
@@ -113,6 +136,26 @@
 # Só a identidade do filesystem entra na comparação. `blkid -p` também devolve campos
 # derivados do superbloco — FSSIZE, FSLASTBLOCK — que mudam legitimamente ao montar, e
 # compará-los inteiros produziria falso positivo de "alguém formatou".
+# fstab do candidato por UUID desde a primeira gravação. O nome `/dev/nvmeXn1` nasce trocado
+# entre origem e destino e aponta para o disco errado no reboot (D48, medido em STG).
+- name: "[bootstrap] Take the filesystem UUID that the fstab entry will name"
+  ansible.builtin.set_fact:
+    data_sync_fs_uuid: >-
+      {{ data_volume_signature.stdout | regex_search('(?m)^UUID=(\S+)$', '\1') | default([], true) | first | default('', true) }}
+    data_sync_mount_src: >-
+      {{ 'UUID=' ~ (data_volume_signature.stdout | regex_search('(?m)^UUID=(\S+)$', '\1') | default([], true) | first | default('', true)) }}
+  tags: [bootstrap, data_sync]
+
+- name: "[bootstrap] Refuse a replicated filesystem without a UUID to name it in fstab"
+  ansible.builtin.assert:
+    that:
+      - data_sync_fs_uuid | length > 0
+    fail_msg: >-
+      {{ data_sync_fs_device }} has no filesystem UUID. Writing fstab by device name would
+      repeat the D48 defect: the name moves between hosts and reboots.
+    quiet: true
+  tags: [bootstrap, data_sync]
+
 - name: "[bootstrap] Record the identity that must survive the bootstrap"
   ansible.builtin.set_fact:
     data_volume_fs_identity: >-
@@ -121,16 +164,28 @@
          | sort | join('|') }}
   tags: [bootstrap, data_sync]
 
+# Linha alvo a partir das opções da origem (pausa), pela mesma regra da fence de B. Sem elas, o
+# comportamento de antes: `defaults` com ro na cópia, dump 0 e pass 0.
+- name: "[bootstrap] Decide the fstab line of the candidate from the source options"
+  ansible.builtin.set_fact:
+    data_sync_fstab_target: "{{ data_sync_guard_item.source_fstab | default(none) | samurai_fstab_target(true) }}"
+  tags: [bootstrap, data_sync]
+
 - name: "[bootstrap] Mount the existing filesystem without granting candidate write authority"
   ansible.posix.mount:
     path: "{{ data_sync_mount_point }}"
-    src: "{{ data_sync_destination }}"
+    src: "{{ data_sync_mount_src }}"
     fstype: "{{ data_volume_fs_type }}"
     state: mounted
+    # `ro` vale só enquanto o candidato não foi ativado: a ativação troca ro por rw na mesma linha.
+    dump: "{{ data_sync_fstab_target.dump | default(0) | int if data_sync_fstab_target.status | default('') in ['applied', 'defaults_refused'] else 0 }}"
+    passno: "{{ data_sync_fstab_target.pass | default(0) | int if data_sync_fstab_target.status | default('') in ['applied', 'defaults_refused'] else 0 }}"
     opts: >-
-      {{ (data_sync_mount_opts | default('defaults') | split(',') | reject('equalto', 'rw') | list + ['ro']) | unique | join(',')
-         if data_sync_campaign_execution_id | length > 0
-         else data_sync_mount_opts | default('defaults') }}
+      {{ data_sync_fstab_target.options | join(',')
+         if data_sync_fstab_target.status | default('') in ['applied', 'defaults_refused']
+         else ((data_sync_mount_opts | default('defaults') | split(',') | reject('equalto', 'rw') | list + ['ro']) | unique | join(',')
+               if data_sync_campaign_execution_id | length > 0
+               else data_sync_mount_opts | default('defaults')) }}
   become: true
   when: data_sync_mount_point | default('') | length > 0
   tags: [bootstrap, data_sync]
@@ -138,7 +193,7 @@
 # Prova do invariante (T21 do plano): a assinatura tem de ser a mesma depois da montagem.
 - name: "[bootstrap] Re-read the signature after mounting"
   ansible.builtin.command:
-    argv: ["blkid", "-p", "-o", "export", "{{ data_sync_destination }}"]
+    argv: ["blkid", "-p", "-o", "export", "{{ data_sync_fs_device }}"]
   become: true
   register: data_volume_signature_after
   changed_when: false
@@ -166,6 +221,20 @@
 # A identidade morria dentro do play. O gate de continuidade julga do lado do
 # control plane e precisa dela como evidência de que o filesystem sobreviveu à
 # montagem — separada da evidência de CONTEÚDO, que vem do resumo relido.
+- name: "[bootstrap] Read back the fstab line the candidate will boot from, by UUID (read-only)"
+  ansible.builtin.shell: |
+    set -uo pipefail
+    awk -v key="UUID=$FS_UUID" '$1 == key { print; exit }' /etc/fstab
+  args:
+    executable: /bin/bash
+  environment:
+    FS_UUID: "{{ data_sync_fs_uuid }}"
+  register: data_sync_fstab_line
+  changed_when: false
+  failed_when: false
+  become: true
+  tags: [bootstrap, data_sync]
+
 - name: "[bootstrap] Publish this volume's filesystem identity for the gate"
   ansible.builtin.set_stats:
     aggregate: true
@@ -175,4 +244,13 @@
           destination_device: "{{ data_sync_destination }}"
           filesystem_identity: "{{ data_volume_fs_identity_after }}"
           mounted_at: "{{ data_sync_mount_point | default('') }}"
+          # Recibo do fstab: a linha alvo decidida pela origem, e a linha que ficou gravada por UUID.
+          fstab_receipt:
+            uuid: "{{ data_sync_fs_uuid }}"
+            status: "{{ data_sync_fstab_target.status | default('source_options_not_informed') }}"
+            refused: "{{ data_sync_fstab_target.refused | default([]) }}"
+            options: "{{ data_sync_fstab_target.options | default(none) }}"
+            dump: "{{ data_sync_fstab_target.dump | default(none) }}"
+            pass: "{{ data_sync_fstab_target.pass | default(none) }}"
+            line: "{{ data_sync_fstab_line.stdout | default('') }}"
   tags: [bootstrap, data_sync]
