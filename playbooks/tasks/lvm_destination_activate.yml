@@ -8,7 +8,7 @@
 - name: "[lvm] Require the planned LVM identity on the guard item"
   ansible.builtin.assert:
     that:
-      - (data_sync_guard_item | default({})).filesystem_lvm is mapping
+      - ((data_sync_guard_item | default({})).filesystem_lvm | default(none)) is mapping
       - (data_sync_guard_item | default({})).filesystem_uuid | default('') | length > 0
     fail_msg: >-
       lvm_identity_missing: {{ data_sync_destination }} is an LVM member, but the plan item does not describe
