@@ -16,7 +16,8 @@
   become: "{{ samurai_consistency_command.parameters.platform | default('linux') != 'windows_server' }}"
   vars:
     # Ações que rodam NA candidata (aap_consistency.py: inspect_candidate, activate_candidate, deactivate_candidate).
-    samurai_on_candidate: "{{ samurai_consistency_command.scope.action in ['inspect_candidate', 'activate_candidate', 'deactivate_candidate'] }}"
+    # Unidades de dados (passo 7): só na candidata quando o comando diz papel 'candidate'; na origem (retorno do rollback) usam o interpretador da origem.
+    samurai_on_candidate: "{{ samurai_consistency_command.scope.action in ['inspect_candidate', 'activate_candidate', 'deactivate_candidate'] or (samurai_consistency_command.scope.action in ['start_data_units', 'prove_data_units', 'stop_data_units'] and samurai_consistency_command.parameters.data_unit_host | default('source') == 'candidate') }}"
     # Ações que devolvem a escrita à origem (módulo: release_abort e restore_source). Só elas usam o descongelamento de emergência.
     samurai_pause_action_release: "{{ samurai_consistency_command.scope.action in ['release_abort', 'restore_source'] }}"
     # D91: identificador determinístico da pausa, igual no acquire e na liberação (identity() sem a ação).

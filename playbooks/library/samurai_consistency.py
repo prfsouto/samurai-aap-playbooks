@@ -3,12 +3,78 @@
 import json
 import os
 import re
+import subprocess
+import time
 from pathlib import Path
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.consistency_boot import FstabBootFence, BootFenceRejected
 from ansible.module_utils.consistency_identity import SourceIdentityRejected, source_disk_bindings
 from ansible.module_utils.consistency_lease import FenceRejected, FilesystemFence, Journal, LinuxFilesystem
+from ansible.module_utils.consistency_units import (UNIT_ACTIONS, UnitJournal, UnitRejected, prove_units,
+                                                    start_units, stop_units, validate_units)
+
+
+class UnitPorts:
+    """Portas do host para as ações de unidade: systemd, montagens e acesso local ao banco.
+
+    subprocess direto (sem shell): run_command do Ansible falha o módulo quando o binário não existe,
+    e a verificação de banco precisa ver a ausência do cliente como resultado, não como falha do módulo.
+    """
+
+    def __init__(self):
+        self.monotonic = time.monotonic
+        self.sleep = time.sleep
+
+    def run(self, argv):
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=600, check=False)
+        except FileNotFoundError:
+            return 127, '', 'command not found'
+        return done.returncode, done.stdout, done.stderr
+
+    @staticmethod
+    def mount_state(mount):
+        if not os.path.ismount(mount):
+            return 'missing'
+        for line in Path('/proc/self/mountinfo').read_text().splitlines():
+            fields = line.split()
+            target = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields[4])
+            if target == mount:
+                return 'readonly' if 'ro' in fields[5].split(',') else 'writable'
+        return 'missing'
+
+    @staticmethod
+    def confirm_writable(mount):
+        LinuxFilesystem.confirm_writable(mount)
+
+
+def run_unit_action(module, command):
+    """Ações de unidade (passo 7): iniciam, verificam ou param as unidades de dados, sem cerca de volume."""
+    if Path('/proc/1/comm').read_text().strip() != 'systemd':
+        module.fail_json(msg='Data unit actions require the systemd host boot path')
+    action = command['scope']['action']
+    changed = action != 'prove_data_units'
+    journal = Journal()
+    lock = journal.lock()
+    try:
+        units = validate_units(command['parameters'].get('units'))
+        diary = UnitJournal(journal.directory)
+        ports = UnitPorts()
+        if action == 'start_data_units':
+            state, rows = 'UNITS_RUNNING', start_units(units, ports, diary)
+        elif action == 'prove_data_units':
+            state, rows = prove_units(units, ports)
+        else:
+            state, rows = 'UNITS_STOPPED', stop_units(units, ports, diary)
+        boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        module.exit_json(changed=changed, consistency_observation=dict(
+            scope=command['scope'], boot_id=boot_id, state=state, units=rows, frozen=[], acquired_at=None,
+            protection=None))
+    except (UnitRejected, FenceRejected, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        module.fail_json(changed=changed, msg=str(exc))
+    finally:
+        os.close(lock)
 
 
 def observed_mounts(module, azure_disks):
@@ -85,6 +151,9 @@ def main():
     module = AnsibleModule(argument_spec=dict(command=dict(type='dict', required=True)), supports_check_mode=False)
     if os.geteuid() != 0:
         module.fail_json(msg='Filesystem fencing requires governed privilege escalation')
+    if module.params['command'].get('scope', {}).get('action') in UNIT_ACTIONS:
+        # Antes da identidade de origem: a candidata não tem a instância da origem no comando.
+        return run_unit_action(module, module.params['command'])
     expected_instance = module.params['command'].get('scope', {}).get('source_instance_id')
     try:
         azure_disks = source_disk_bindings(expected_instance)
