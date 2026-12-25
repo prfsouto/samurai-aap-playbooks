@@ -1,7 +1,8 @@
 # Native observations only. Failed reads terminate instead of publishing absence.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$versionPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$cv = Get-ItemProperty -LiteralPath $versionPath
 if ($null -eq $cv.UBR -or -not $cv.CurrentBuild -or -not $cv.InstallationType) {
     throw 'Windows build, UBR or installation type was not observed'
 }
@@ -48,10 +49,16 @@ if (Test-Path -LiteralPath $frameworkPath) {
     $value = Get-ItemProperty -LiteralPath $frameworkPath
     $framework = [pscustomobject]@{ release = $value.Release; version = [string]$value.Version }
 }
+$dotnet = @(Get-RuntimeVersions 'Microsoft.NETCore.App')
+$aspnetcore = @(Get-RuntimeVersions 'Microsoft.AspNetCore.App')
+$windowsDesktop = @(Get-RuntimeVersions 'Microsoft.WindowsDesktop.App')
 $rebootAfter = Get-RebootObservation
 $bootAfter = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
 $hotfixesAfter = @(Get-HotFix | ForEach-Object { $_.HotFixID } | Sort-Object)
-if ($rebootBefore.pending -ne $rebootAfter.pending -or $bootBefore -ne $bootAfter -or
+$cvAfter = Get-ItemProperty -LiteralPath $versionPath
+if ($cv.CurrentBuild -ne $cvAfter.CurrentBuild -or $cv.UBR -ne $cvAfter.UBR -or
+    $cv.InstallationType -ne $cvAfter.InstallationType -or
+    $rebootBefore.pending -ne $rebootAfter.pending -or $bootBefore -ne $bootAfter -or
     ($hotfixes -join ',') -ne ($hotfixesAfter -join ',')) {
     throw 'Windows patch/reboot observation changed during collection'
 }
@@ -66,8 +73,8 @@ if ($rebootBefore.pending -ne $rebootAfter.pending -or $bootBefore -ne $bootAfte
     last_boot_at = $bootAfter
     patch_observation_stable = $true
     edge = $edge
-    dotnet = @(Get-RuntimeVersions 'Microsoft.NETCore.App')
-    aspnetcore = @(Get-RuntimeVersions 'Microsoft.AspNetCore.App')
-    windowsdesktop = @(Get-RuntimeVersions 'Microsoft.WindowsDesktop.App')
+    dotnet = $dotnet
+    aspnetcore = $aspnetcore
+    windowsdesktop = $windowsDesktop
     dotnet_framework = $framework
 } | ConvertTo-Json -Depth 5 -Compress
