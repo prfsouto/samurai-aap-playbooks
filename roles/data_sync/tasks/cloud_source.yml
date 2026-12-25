@@ -8,7 +8,8 @@
 # sem SDK e a credencial fora do processo que escreve em bloco.
 #
 # O volume criado aqui é efêmero: nasce nesta operação, é etiquetado, e o cleanup o
-# destrói. Ele não sobrevive ao estágio.
+# destrói. Se o candidato sai do ar, o cleanup não roda: a remoção do servidor acha o volume
+# por estas etiquetas e o apaga (samurai_aws_disk_copies.py).
 # ============================================================================
 
 - name: "[data_sync] Require the campaign destination credential"
@@ -105,13 +106,15 @@
     volume_type: "{{ data_sync_cloud_volume_type }}"
     encrypted: true
     kms_key_id: "{{ data_sync_cloud_kms_key_id | trim }}"
-    tags:
+    # O Ansible não resolve expressão em chave de dicionário YAML: a da organização entra pelo `combine`.
+    tags: "{{ data_sync_volume_tags | combine({data_sync_org_tag: organization_id | string}) }}"
+    state: present
+  vars:
+    data_sync_volume_tags:
       Name: "samurai-data-sync-{{ data_sync_execution_id }}"
       managed_by: samurai-shield
       samurai_execution_id: "{{ data_sync_execution_id }}"
-      "{{ data_sync_org_tag }}": "{{ organization_id | string }}"
       ephemeral: "true"
-    state: present
   delegate_to: localhost
   environment: "{{ campaign_destination_environment | default({}) }}"
   no_log: "{{ samurai_engine_callback_auth | default(false) | bool }}"
