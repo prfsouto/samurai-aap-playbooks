@@ -721,10 +721,12 @@
              and (inventory_collect_service_data_mounts.stdout | default('') | trim) is match('^\{.*\}$'))
          else {'status': 'unavailable', 'reason': 'root_refused' if _iic_mounts_refused else 'collector_failed'} }}
   vars:
-    # O sudo não deixou o comando começar. Prazo estourado também sai sem `rc`, mas não é recusa do sudo.
+    # O sudo não deixou o comando começar. Prazo estourado também sai sem `rc`, mas não é recusa do sudo; o ansible-core
+    # 2.16, o do AAP, só diz isso no texto da falha.
     _iic_mounts_refused: >-
       {{ (inventory_collect_service_data_mounts.rc is not defined
-          and inventory_collect_service_data_mounts.timedout is not defined)
+          and inventory_collect_service_data_mounts.timedout is not defined
+          and 'in the expected time frame' not in (inventory_collect_service_data_mounts.msg | default('')))
          or inventory_collect_service_data_mounts.module_stderr is defined }}
   when: (ansible_facts.service_mgr | default('')) == 'systemd'
   tags: [inventory_collect, collect]
@@ -740,7 +742,8 @@
   vars:
     _iic_unit_files_refused: >-
       {{ (inventory_collect_data_unit_configuration.rc is not defined
-          and inventory_collect_data_unit_configuration.timedout is not defined)
+          and inventory_collect_data_unit_configuration.timedout is not defined
+          and 'in the expected time frame' not in (inventory_collect_data_unit_configuration.msg | default('')))
          or inventory_collect_data_unit_configuration.module_stderr is defined }}
   when: not (inventory_collect_data_unit_configuration.skipped | default(false) | bool)
   tags: [inventory_collect, collect]
