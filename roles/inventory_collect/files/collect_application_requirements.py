@@ -526,6 +526,10 @@ class Collector(object):
         row["libraries"] = [dict(rows[soname], package=self.package(rows[soname]["path"])
                                  if rows[soname]["path"] else None) for soname in sorted(rows)]
 
+    def unopened(self, path):
+        """The ``unread`` line of a file that could not be opened."""
+        return {"path": path, "reason": "file_unread" if self.denied(path) or self.fs.is_file(path) else "file_absent"}
+
     def describe(self, path, entry):
         """The contract row of one application."""
         kind, interpreter, spec, files = self.kind(path), entry["interpreter"], None, []
@@ -535,8 +539,7 @@ class Collector(object):
                "units": sorted(entry["units"]), "triggered_by": sorted(entry["triggered_by"]),
                "running": entry["running"], "interpreter": None, "unread": []}
         if kind is None:
-            row["unread"].append({"path": path, "reason": "file_unread" if self.denied(path) or self.fs.is_file(path)
-                                  else "file_absent"})
+            row["unread"].append(self.unopened(path))
         elif entry["cut"]:
             row["unread"].append({"path": path, "reason": "script_over_limit"})
         if interpreter is not None:
@@ -545,6 +548,7 @@ class Collector(object):
             row["interpreter"] = {"path": final, "package": self.package(final),
                                   "language": spec.language if spec else None}
             files = [final] if not self.red_hat(final) and self.kind(final) == "elf" else []
+            row["unread"] += [] if self.kind(final) else [self.unopened(final)]
         elif kind == "elf":
             files = [path]
         files += [name for name in sorted(entry["mapped"])
