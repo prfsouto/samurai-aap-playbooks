@@ -745,6 +745,38 @@
   when: not (inventory_collect_data_unit_configuration.skipped | default(false) | bool)
   tags: [inventory_collect, collect]
 
+# O que cada programa de fora da Red Hat exige do sistema, lido com a conta da coleta: o que ela não pode abrir sai em
+# `unread`. Lê cabeçalho de arquivo, script de shell e /proc; nenhum programa do servidor roda, e linha de comando,
+# ambiente e texto de script não saem dele. O leitor de ELF vai no stdin porque passa do limite de um argumento.
+- name: "[inventory_collect] Measure what each application needs from this OS version (read-only, no elevation)"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - "-c"
+      - "{{ lookup('file', role_path + '/files/collect_application_requirements.py') }}"
+    stdin: "{{ {'probe': lookup('file', role_path + '/files/collect_rhel_package_usage_v2.py')} | to_json }}"
+  register: inventory_collect_application_requirements
+  become: false
+  changed_when: false
+  failed_when: false
+  # Prazo estourado falha sem passar por `failed_when` e encerraria a coleta.
+  ignore_errors: true
+  no_log: true
+  timeout: 45
+  when: (ansible_facts.distribution | default('')) == 'RedHat'
+  tags: [inventory_collect, collect]
+
+- name: "[inventory_collect] Record what each application needs, unavailable when it did not measure"
+  ansible.builtin.set_fact:
+    inventory_collect_application_requirements_fact: >-
+      {{ (inventory_collect_application_requirements.stdout | trim | from_json)
+         if ((inventory_collect_application_requirements.rc | default(1)) == 0
+             and (inventory_collect_application_requirements.stdout | default('') | trim) is match('^\{.*\}$'))
+         else {'schema_version': 'samurai.application_requirements/v1', 'status': 'unavailable',
+               'reason': 'collector_failed'} }}
+  when: not (inventory_collect_application_requirements.skipped | default(false) | bool)
+  tags: [inventory_collect, collect]
+
 # Falha de qualquer um dos dois relatórios vira `unavailable`: sem isso o REE leria ausência de LVM
 # onde a coleta simplesmente não conseguiu ver.
 - name: "[inventory_collect] Publish the LVM observation (unavailable when either report fails)"
