@@ -34,6 +34,13 @@ data_sync_tls_key: ""
 # Teto de tempo. Volume grande em rede lenta leva horas; um job sem teto trava a janela.
 data_sync_timeout_seconds: 86400
 
+# De quanto em quanto tempo a cópia informa o andamento. O fim é percebido na hora, sem esperar o intervalo.
+data_sync_report_seconds: 60
+data_sync_report_retries: "{{ (data_sync_timeout_seconds | int / data_sync_report_seconds | int) | round(0, 'ceil') | int + 5 }}"
+
+# Roda o programa com o log no arquivo que vem a seguir. O resultado continua na saída padrão.
+data_sync_logged: [/bin/sh, -c, 'exec "$@" 2>"$0"']
+
 data_sync_remove_binary: true
 
 # Escrever em dispositivo de bloco exige elevação no host real. O cenário local do

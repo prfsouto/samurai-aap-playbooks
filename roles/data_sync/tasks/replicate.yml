@@ -253,14 +253,29 @@
       changed_when: false
       tags: [data_sync]
 
+    # Um job assíncrono só devolve o que escreveu quando termina. O log vai para um arquivo, e a tarefa
+    # seguinte lê dele quanto já foi copiado, de minuto em minuto.
     - name: "[data_sync] Replicate"
       ansible.builtin.command:
-        argv: "{{ [data_sync_binary_dest, 'copy'] + data_sync_args }}"
+        argv: "{{ data_sync_logged + [data_sync_journal_dir ~ '/' ~ data_sync_execution_id ~ '.copy.log', data_sync_binary_dest, 'copy'] + data_sync_args }}"
+      become: "{{ data_sync_become | bool }}"
+      register: data_sync_copy_job
+      async: "{{ data_sync_timeout_seconds }}"
+      poll: 0
+      tags: [data_sync]
+
+    - name: "[data_sync] Follow the copy until it ends"
+      samurai_copy_progress:
+        results_file: "{{ data_sync_copy_job.results_file }}"
+        log_file: "{{ data_sync_journal_dir }}/{{ data_sync_execution_id }}.copy.log"
+        wait_seconds: "{{ data_sync_report_seconds }}"
       become: "{{ data_sync_become | bool }}"
       register: data_sync_run
-      changed_when: data_sync_run.rc == 0
-      async: "{{ data_sync_timeout_seconds }}"
-      poll: 15
+      until: data_sync_run.finished | default(true) | bool
+      retries: "{{ data_sync_report_retries }}"
+      delay: 0
+      vars: {ansible_ssh_retries: 8}
+      changed_when: data_sync_run.rc | default(1) == 0
       tags: [data_sync]
 
     - name: "[data_sync] Parse the engine result"
@@ -274,12 +289,27 @@
     # os dois resumos é o control plane; aqui só se mede.
     - name: "[data_sync] Read both sides back and publish each digest"
       ansible.builtin.command:
-        argv: "{{ [data_sync_binary_dest, 'verify'] + data_sync_args }}"
+        argv: "{{ data_sync_logged + [data_sync_journal_dir ~ '/' ~ data_sync_execution_id ~ '.verify.log', data_sync_binary_dest, 'verify'] + data_sync_args }}"
       become: "{{ data_sync_become | bool }}"
-      register: data_sync_verify_run
+      register: data_sync_verify_job
       changed_when: false
       async: "{{ data_sync_timeout_seconds }}"
-      poll: 15
+      poll: 0
+      when: data_sync_verify_enabled | bool
+      tags: [data_sync]
+
+    - name: "[data_sync] Follow the readback until it ends"
+      samurai_copy_progress:
+        results_file: "{{ data_sync_verify_job.results_file }}"
+        log_file: "{{ data_sync_journal_dir }}/{{ data_sync_execution_id }}.verify.log"
+        wait_seconds: "{{ data_sync_report_seconds }}"
+      become: "{{ data_sync_become | bool }}"
+      register: data_sync_verify_run
+      until: data_sync_verify_run.finished | default(true) | bool
+      retries: "{{ data_sync_report_retries }}"
+      delay: 0
+      vars: {ansible_ssh_retries: 8}
+      changed_when: false
       when: data_sync_verify_enabled | bool
       tags: [data_sync]
 
@@ -354,6 +384,19 @@
       become: "{{ data_sync_become | bool }}"
       when: data_sync_remove_binary | bool
       register: data_sync_binary_cleanup
+      failed_when: false
+      tags: [data_sync]
+
+    - name: "[data_sync] Remove the copy logs and the finished job records"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      become: "{{ data_sync_become | bool }}"
+      loop: >-
+        {{ [data_sync_journal_dir ~ '/' ~ data_sync_execution_id ~ '.copy.log',
+            data_sync_journal_dir ~ '/' ~ data_sync_execution_id ~ '.verify.log',
+            (data_sync_copy_job | default({})).results_file | default(''),
+            (data_sync_verify_job | default({})).results_file | default('')] | select | list }}
       failed_when: false
       tags: [data_sync]
 
