@@ -13,6 +13,7 @@ _SERVERS = {"target": "new server", "source": "source server"}
 _DISK_TAG, _START_TAG, _ATTACH_TAG = (
     "samurai_removal_volume_id", "samurai_removal_server_last_start", "samurai_removal_volume_attached_at")
 _CREATION_TAG = "SamuraiExecutionId"  # gravada na instância quando ela nasce de uma troca
+_DATA_COPY_TAG = "samurai_execution_id"  # gravada pela cópia de dados no disco que ela abre de uma foto da origem
 _GONE = {"State": {"Name": "terminated"}}  # o servidor que a AWS não lista mais
 # As outras chamadas também rodam depois da exclusão, e a recusa delas não prova que nada foi apagado.
 _BEFORE_DELETING = ("GetCallerIdentity", "DescribeSnapshots", "StopInstances", "CreateSnapshot", "TerminateInstances")
@@ -38,6 +39,10 @@ def _pages(call, key, **params):
         if not page.get("NextToken"):
             return rows
         params["NextToken"] = page["NextToken"]
+
+
+def _by_tags(tags):
+    return [{"Name": f"tag:{key}", "Values": [value]} for key, value in tags.items()]
 
 
 def _wait(read):
@@ -106,20 +111,49 @@ def _reached(ec2, removal, *states):
     return _wait(read)
 
 
-def _disks(ec2, removal, server):
+def _volumes(ec2, volume_ids):
+    filters = [{"Name": "volume-id", "Values": sorted(volume_ids)}]
+    return _pages(ec2.describe_volumes, "Volumes", Filters=filters) if volume_ids else []
+
+
+def _temporary_disks(ec2, removal):
+    """Os discos que a cópia de dados desta troca abriu das fotos da origem e deixou presos a este servidor ou soltos.
+
+    Só repetem o que está na foto, e por isso saem sem cópia. O disco sem a prova inteira continua fora da lista.
+    """
+    tags = {"managed_by": "samurai-shield", "ephemeral": "true", _DATA_COPY_TAG: f"dc-{removal['execution_id']}-*"}
+    rows = [row for row in _pages(ec2.describe_volumes, "Volumes", Filters=_by_tags(tags)) if row.get("SnapshotId")
+            and {holder.get("InstanceId") for holder in row.get("Attachments") or []} <= {removal["instance_id"]}]
+    photos = _photos(ec2, {row["SnapshotId"] for row in rows})
+    return {row["VolumeId"]: row for row in rows if _of_this_organization(removal, row, photos.get(row["SnapshotId"], {}))}
+
+
+def _photos(ec2, snapshot_ids):
+    filters = [{"Name": "snapshot-id", "Values": sorted(snapshot_ids)}, *_by_tags({"managed_by": "samurai-shield"})]
+    rows = _pages(ec2.describe_snapshots, "Snapshots", OwnerIds=["self"], Filters=filters) if snapshot_ids else []
+    return {row["SnapshotId"]: row for row in rows}
+
+
+def _of_this_organization(removal, disk, photo):
+    """Um dos dois diz de quem é, e nenhum diz outra: a cópia de dados já gravou disco com essa etiqueta só na foto."""
+    owners = {_tags(resource).get("samurai_organization_id") for resource in (disk, photo)} - {None}
+    return owners == {str(removal["organization_id"])}
+
+
+def _disks(ec2, removal, server, temporary=()):
     """Os discos da lista que ainda existem. Disco a mais, de outro dono, preso a outra máquina ou de outro tamanho recusa a remoção."""
     name, kept = _SERVERS[removal["side"]], _exists(server)
     sizes = {disk["volume_id"]: disk["size_gib"] for disk in removal["disks"]}
     if not sizes and kept:
         _refuse(f"The removal arrived without the disks of the {name}", f"Remove the {name} again")
     attached = {row["Ebs"]["VolumeId"] for row in server.get("BlockDeviceMappings") or []}
-    if extra := sorted(attached - set(sizes)):
+    if extra := sorted(attached - set(sizes) - set(temporary)):
         _refuse(f"The {name} has disks outside the list of this removal ({', '.join(extra)})",
                 f"Detach them in AWS, then remove the {name} again", kept=kept)
     owner = {"samurai_organization_id": ("organization", removal["organization_id"])}
     if removal["side"] == "target":  # a origem pode ter nascido de outra troca, e os discos dela trazem a etiqueta daquela
         owner["samurai_campaign_server_execution_id"] = ("replacement", removal["execution_id"])
-    rows = _pages(ec2.describe_volumes, "Volumes", Filters=[{"Name": "volume-id", "Values": sorted(sizes)}]) if sizes else []
+    rows = _volumes(ec2, sizes)
     for row in rows:
         volume_id, size = row["VolumeId"], sizes[row["VolumeId"]]
         _require_owner(removal, row, f"Disk {volume_id}", owner, kept=kept)
@@ -140,8 +174,7 @@ def _owner_tags(removal):
 
 def _copies(ec2, removal):
     """A cópia mais nova de cada disco feita por esta remoção, em qualquer job."""
-    rows = _pages(ec2.describe_snapshots, "Snapshots", OwnerIds=["self"], Filters=[
-        {"Name": f"tag:{key}", "Values": [value]} for key, value in _owner_tags(removal).items()])
+    rows = _pages(ec2.describe_snapshots, "Snapshots", OwnerIds=["self"], Filters=_by_tags(_owner_tags(removal)))
     return {_tags(row).get(_DISK_TAG): row for row in sorted(rows, key=lambda row: row["StartTime"])}
 
 
@@ -183,9 +216,9 @@ def _serves(copy, wanted, disk, removal, server):
             and (disk is None or not _may_miss_changes(copy, server, disk)))
 
 
-def _read(ec2, removal, server):
+def _read(ec2, removal, server, temporary):
     """Os discos que ainda existem, as cópias desta remoção e os discos que ainda precisam de uma."""
-    disks, copies = _disks(ec2, removal, server), _copies(ec2, removal)
+    disks, copies = _disks(ec2, removal, server, temporary), _copies(ec2, removal)
     missing = [wanted["volume_id"] for wanted in removal["disks"] if not _serves(
         copies.get(wanted["volume_id"]), wanted, disks.get(wanted["volume_id"]), removal, server)]
     if lost := [volume_id for volume_id in missing if volume_id not in disks]:
@@ -242,10 +275,11 @@ def _delete_disk(ec2, removal, volume_id):
                     f"({_code(exc)})", f"Delete it in AWS, then remove the {name} again", kept=False)
 
 
-def _delete_disks(ec2, removal):
+def _delete_disks(ec2, removal, temporary):
     def delete_released():
         """Apaga os discos que já se soltaram e diz se não sobrou nenhum."""
-        disks = _disks(ec2, removal, _GONE)
+        # Os temporários por último: se a remoção parar antes, a tentativa seguinte ainda os encontra e os registra.
+        disks = _disks(ec2, removal, _GONE) or {row["VolumeId"]: row for row in _volumes(ec2, temporary)}
         for volume_id in [key for key, row in disks.items() if row["State"] == "available"]:
             _delete_disk(ec2, removal, volume_id)
         return not disks
@@ -288,14 +322,20 @@ def _item(wanted, copy, server, disk):
             "may_miss_last_changes": _may_miss_changes(copy, server, disk)}
 
 
-def _evidence(removal, server, disks, copies, *, ready):
-    """`server` e `disks` são os da conferência; com `ready`, os dois já saíram da AWS."""
+def _temporary_item(disk):
+    return {"volume_id": disk["VolumeId"], "snapshot_id": disk["SnapshotId"], "size_gib": disk["Size"],
+            "replication_execution_id": _tags(disk)[_DATA_COPY_TAG]}
+
+
+def _evidence(removal, server, disks, copies, temporary, *, ready):
+    """`server`, `disks` e `temporary` são os da conferência; com `ready`, os três já saíram da AWS."""
     volume_ids = [disk["volume_id"] for disk in removal["disks"]]
     return {
         "schema": SCHEMA, "ready": ready, "organization_id": removal["organization_id"], "execution_id": removal["execution_id"],
         "side": removal["side"], "account_id": removal["account_id"], "instance_id": removal["instance_id"],
         "instance_absent": ready or not _exists(server),
         "volume_ids_absent": sorted(volume_id for volume_id in volume_ids if ready or volume_id not in disks),
+        "temporary_disks_deleted": [_temporary_item(temporary[volume_id]) for volume_id in sorted(temporary)] if ready else [],
         "items": [_item(disk, copies[disk["volume_id"]], server, disks.get(disk["volume_id"])) for disk in removal["disks"]]}
 
 
@@ -303,18 +343,19 @@ def advance(ec2, removal):
     """Um passo por job: copia os discos que faltam ou, com todas as cópias completas, apaga o servidor e os discos."""
     server = _server(ec2, removal)
     _require_identity(removal, server)
-    _read(ec2, removal, server)  # o que recusa a remoção aparece antes de o servidor parar
+    temporary = _temporary_disks(ec2, removal)
+    _read(ec2, removal, server, temporary)  # o que recusa a remoção aparece antes de o servidor parar
     # A marca das cópias sai da leitura que viu o servidor parado: se ele ligar antes da cópia, ela não serve.
     server = _stop(ec2, removal)
-    disks, copies, missing = _read(ec2, removal, server)
+    disks, copies, missing = _read(ec2, removal, server, temporary)
     if missing:
         copies = _copy(ec2, removal, server, [disks[volume_id] for volume_id in missing])
     ready = not missing and all(copies[wanted["volume_id"]]["State"] == "completed" for wanted in removal["disks"])
     if ready:
         _terminate(ec2, removal, server, [copies[volume_id] for volume_id in disks])
-        _delete_disks(ec2, removal)
-    return {"changed": bool(missing) or ready and (_exists(server) or bool(disks)),
-            "cloud_cleanup": _evidence(removal, server, disks, copies, ready=ready)}
+        _delete_disks(ec2, removal, temporary)
+    return {"changed": bool(missing) or ready and (_exists(server) or bool(disks) or bool(temporary)),
+            "cloud_cleanup": _evidence(removal, server, disks, copies, temporary, ready=ready)}
 
 
 def _code(exc):
