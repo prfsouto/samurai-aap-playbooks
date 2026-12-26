@@ -17,13 +17,18 @@
     quiet: true
   tags: [bootstrap, data_sync, lvm]
 
+- name: "[lvm] Read how this LVM tells the destination from the temporary disk of the copy"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_view.yml"
+  tags: [bootstrap, data_sync, lvm]
+
 - name: "[lvm] Register the destination member in the devices file"
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_devices.yml"
+  when: lvm_destination_view | length == 0
   tags: [bootstrap, data_sync, lvm]
 
 - name: "[lvm] Read the volume group carried by the destination member"
   ansible.builtin.command:
-    argv: [pvs, --noheadings, -o, vg_name, --, "{{ data_sync_destination }}"]
+    argv: "{{ ['pvs'] + lvm_destination_view + ['--noheadings', '-o', 'vg_name', '--', data_sync_destination] }}"
   become: true
   register: lvm_boot_pv
   changed_when: false
@@ -31,7 +36,7 @@
 
 - name: "[lvm] List the logical volumes of the group the destination carries"
   ansible.builtin.command:
-    argv: [lvs, --noheadings, -o, lv_name, --, "{{ data_sync_guard_item.filesystem_lvm.volume_group }}"]
+    argv: "{{ ['lvs'] + lvm_destination_view + ['--noheadings', '-o', 'lv_name', '--', data_sync_guard_item.filesystem_lvm.volume_group] }}"
   become: true
   register: lvm_boot_lvs
   changed_when: false
@@ -48,7 +53,7 @@
 
 - name: "[lvm] Activate the copied volume group"
   ansible.builtin.command:
-    argv: [vgchange, -ay, --, "{{ data_sync_guard_item.filesystem_lvm.volume_group }}"]
+    argv: "{{ ['vgchange'] + lvm_destination_view + ['-ay', '--', data_sync_guard_item.filesystem_lvm.volume_group] }}"
   become: true
   changed_when: true
   tags: [bootstrap, data_sync, lvm]
@@ -75,4 +80,22 @@
       the logical volume {{ data_sync_fs_device }} does not carry the planned filesystem UUID.
       The copied data is not the volume the plan describes; nothing is mounted.
     quiet: true
+  tags: [bootstrap, data_sync, lvm]
+
+# A lista guarda o número do volume da nuvem: se ela ficasse, um backup restaurado noutro volume subiria sem os dados.
+- name: "[lvm] Drop the devices file that only served the copy"
+  ansible.builtin.file:
+    path: /etc/lvm/devices/system.devices
+    state: absent
+  become: true
+  when: (lvm_devices_file_use.stdout | trim) == 'only_for_the_copy'
+  tags: [bootstrap, data_sync, lvm]
+
+- name: "[lvm] Give LVM back the setting this guest had before the copy"
+  ansible.builtin.blockinfile:
+    path: /etc/lvm/lvmlocal.conf
+    marker: "# {mark} SAMURAI LVM DATA COPY"
+    state: absent
+  become: true
+  when: (lvm_devices_file_use.stdout | trim) == 'only_for_the_copy'
   tags: [bootstrap, data_sync, lvm]

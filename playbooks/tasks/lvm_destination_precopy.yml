@@ -4,9 +4,11 @@
 #   create      disco em branco; o VG planejado não existe em B
 #   deactivate  o PV do disco já é o VG planejado (delta final): desmonta o LV e desativa o VG
 #   (recusa)    assinatura estranha no disco, VG de mesmo nome em B ou PV de outro VG
-# O LVM não enxerga o disco de dados enquanto o engine escreve: o disco sai do arquivo de dispositivos
-# (`lvmdevices --deldev`) logo antes da escrita, e volta depois do delta final (lvm_destination_activate.yml).
-# Sem o arquivo (RHEL 8 ou imagem sem LVM), a recusa é nomeada; a configuração global do lvm.conf não é tocada.
+# O LVM não enxerga o disco de dados enquanto o engine escreve. O LVM deste servidor decide o meio:
+#   segue a lista de dispositivos     o disco sai dela logo antes da escrita e volta em lvm_destination_activate.yml
+#   tem a lista, mas desligada        a lista vale só durante a cópia
+#   não tem a lista (sem lvmdevices)  um filtro com os discos que o servidor já usa vale só durante a cópia
+# O que vale só durante a cópia fica num bloco próprio do lvmlocal.conf. O lvm.conf não é tocado.
 
 - name: "[lvm] Read the destination signature before any copy"
   ansible.builtin.command:
@@ -17,27 +19,99 @@
   failed_when: false
   tags: [data_sync, lvm]
 
-# RHEL 8 não tem `lvmdevices`: sem o arquivo de dispositivos o disco não sai da visão do LVM. Recusa
-# nomeada em vez de caminho improvisado; o VG de sistema não é alterado.
-- name: "[lvm] Require the LVM devices file tool (RHEL 9 or later)"
+- name: "[lvm] Read how this LVM tells the destination from the temporary disk of the copy"
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/lvm_destination_view.yml"
+  tags: [data_sync, lvm]
+
+- name: "[lvm] Look for the LVM of this guest and its devices file tool"
   ansible.builtin.command:
-    argv: [sh, -c, "command -v lvmdevices"]
+    argv: [sh, -c, "command -v lvm >/dev/null && { command -v lvmdevices || true; }"]
   become: true
   register: lvm_devices_tool
   changed_when: false
   failed_when: false
   tags: [data_sync, lvm]
 
-- name: "[lvm] Refuse a guest without the LVM devices file, by name"
+- name: "[lvm] Refuse a guest without LVM, by name"
   ansible.builtin.assert:
     that:
       - lvm_devices_tool.rc == 0
     fail_msg: >-
-      lvm_devices_file_unavailable: this guest has no lvmdevices tool, so the copied disk
-      cannot be kept out of the LVM view during the copy. Refusing instead of changing the
-      system volume group or lvm.conf.
+      lvm_unavailable: the source keeps this data in LVM and this guest has no LVM tools to open it.
+      Nothing was written to the disk.
     quiet: true
   tags: [data_sync, lvm]
+
+- name: "[lvm] Keep the data disks out of LVM only while the copy writes"
+  when: lvm_destination_view | length > 0
+  tags: [data_sync, lvm]
+  vars:
+    # Sem a lista, o LVM lê todos os nomes de cada disco, inclusive o do UUID, que não muda num reboot.
+    lvm_copy_setting: >-
+      {{ 'use_devicesfile=1' if lvm_devices_tool.stdout | length > 0 else
+         'global_filter=[' ~ (lvm_guest_pvs.stdout.split()
+                              | map('regex_replace', '^(.+)$', '"a|^/dev/disk/by-id/lvm-pv-uuid-\1$|"') | list
+                              + ['"r|.*|"']) | join(',') ~ ']' }}
+  block:
+    - name: "[lvm] Read the volumes this guest uses, without the destination or a copy of it"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        dest={{ data_sync_destination | quote }}
+        copied=$(blkid -p -s UUID -o value -- "$dest" || true)
+        pvs --noheadings -o pv_name,pv_uuid | awk -v dest="$dest" -v copied="$copied" '$1 != dest && $2 != copied {print $2}'
+      args:
+        executable: /bin/bash
+      become: true
+      register: lvm_guest_pvs
+      changed_when: false
+      when: lvm_devices_tool.stdout | length == 0
+
+    - name: "[lvm] Try the filter before it is written"
+      ansible.builtin.command:
+        argv: [pvs, --config, "devices { {{ lvm_copy_setting }} }", --noheadings, -o, pv_uuid]
+      become: true
+      register: lvm_filtered_pvs
+      changed_when: false
+      when: lvm_devices_tool.stdout | length == 0
+
+    - name: "[lvm] Refuse a filter that hides a volume this guest uses, by name"
+      ansible.builtin.assert:
+        that:
+          - lvm_filtered_pvs.stdout.split() | sort == lvm_guest_pvs.stdout.split() | sort
+        fail_msg: >-
+          lvm_filter_incomplete: through the filter LVM sees {{ lvm_filtered_pvs.stdout.split() }}, and this guest
+          uses {{ lvm_guest_pvs.stdout.split() }}. Nothing was written to the disk.
+        quiet: true
+      when: lvm_devices_tool.stdout | length == 0
+
+    - name: "[lvm] Write the setting in a block of its own"
+      ansible.builtin.blockinfile:
+        path: /etc/lvm/lvmlocal.conf
+        marker: "# {mark} SAMURAI LVM DATA COPY"
+        block: |
+          devices {
+            {{ lvm_copy_setting }}
+          }
+        create: true
+      become: true
+
+    - name: "[lvm] Read the setting back, as LVM applies it"
+      ansible.builtin.command:
+        argv: [lvmconfig, --type, full, "devices/{{ lvm_copy_setting | regex_replace('=.*') }}"]
+      become: true
+      register: lvm_applied_setting
+      changed_when: false
+
+    - name: "[lvm] Refuse a guest whose LVM ignores the setting, by name"
+      ansible.builtin.assert:
+        that:
+          # O lvmconfig escreve sem colchetes a lista de um item só.
+          - lvm_applied_setting.stdout | trim | regex_replace('[][]') == lvm_copy_setting | regex_replace('[][]')
+        fail_msg: >-
+          lvm_copy_setting_ignored: lvmlocal.conf asks for {{ lvm_copy_setting }} and LVM applies
+          {{ lvm_applied_setting.stdout | trim }}, so it would open the disk during the copy.
+          Nothing was written to the disk.
+        quiet: true
 
 # Arquivo de dispositivos ausente (medição 0: imagem RHEL da AWS sem LVM no disco de sistema).
 # Com PV de sistema, cada um entra com `lvmdevices --adddev`. Sem PV de sistema, cria o arquivo vazio
@@ -53,7 +127,10 @@
     if [ ! -f "$f" ]; then
       [ -d /etc/lvm/devices ] || install -d -m 0700 /etc/lvm/devices
       trap 'rc=$?; [ "$rc" -eq 0 ] || rm -f -- "$f"' EXIT
-      members=$(pvs --noheadings -o pv_name) || { echo "lvm_system_members_unreadable" >&2; exit 5; }
+      # Um disco com o mesmo UUID do destino é cópia dele: na lista, o LVM o abriria durante a escrita.
+      copied=$(blkid -p -s UUID -o value -- "$dest" || true)
+      members=$(pvs --noheadings -o pv_name,pv_uuid | awk -v copied="$copied" 'copied == "" || $2 != copied {print $1}') ||
+        { echo "lvm_system_members_unreadable" >&2; exit 5; }
       for pv in $members; do
         [ "$pv" = "$dest" ] && continue
         lvmdevices --adddev "$pv" || { echo "lvm_devices_adddev_failed: $pv" >&2; exit 5; }
@@ -71,13 +148,14 @@
     executable: /bin/bash
   become: true
   changed_when: false
+  when: lvm_devices_tool.stdout | length > 0
   tags: [data_sync, lvm]
 
 # O disco de dados NÃO entra no arquivo de dispositivos antes do delta final. Para ler o VG do PV, a
 # consulta ignora o arquivo (`use_devicesfile = 0`), que é só leitura de metadados.
 - name: "[lvm] Read the volume group carried by the destination member, without adding it to the devices file"
   ansible.builtin.command:
-    argv: [pvs, --config, "devices { use_devicesfile = 0 }", --noheadings, -o, vg_name, --, "{{ data_sync_destination }}"]
+    argv: "{{ ['pvs'] + (lvm_destination_view or ['--config', 'devices { use_devicesfile = 0 }']) + ['--noheadings', '-o', 'vg_name', '--', data_sync_destination] }}"
   become: true
   register: lvm_dest_pv
   changed_when: false
@@ -124,8 +202,9 @@
     set -eu
     vg="{{ data_sync_item.filesystem_lvm.volume_group }}"
     lv="/dev/$vg/{{ data_sync_item.filesystem_lvm.logical_volume }}"
-    if [ -e "$lv" ] || vgs --noheadings -o vg_name 2>/dev/null | awk '{print $1}' | grep -qx -- "$vg"; then
-      vgchange -an -- "$vg"
+    view=({{ lvm_destination_view | map('quote') | join(' ') }})
+    if [ -e "$lv" ] || vgs "${view[@]}" --noheadings -o vg_name 2>/dev/null | awk '{print $1}' | grep -qx -- "$vg"; then
+      vgchange "${view[@]}" -an -- "$vg"
     fi
   args:
     executable: /bin/bash

@@ -370,8 +370,8 @@ step that can require building an image. Then validate with `ACTION=Check`
 against a single host before allowing `Apply`.
 
 **1. Execution Environment.** The `winrm` connection plugin needs the **`pywinrm`**
-Python library, and `ansible-galaxy` cannot install Python dependencies — so
-`requirements.yml` does not cover this. If the EE lacks it, no Job Template
+Python library. The collections kept in this repository bring no Python
+dependency, so they do not cover this. If the EE lacks it, no Job Template
 setting can compensate; a custom EE is required.
 
 ```bash

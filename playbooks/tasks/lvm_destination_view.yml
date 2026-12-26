@@ -1,0 +1,22 @@
+---
+# Publica `lvm_destination_view`, os argumentos que fazem um comando do LVM enxergar só o disco de destino.
+# O disco temporário da cópia tem o mesmo UUID de PV do destino: com os dois à vista, o LVM escolheria um deles.
+# LVM que segue a lista de dispositivos por conta própria recebe vazio, porque a lista já separa os dois.
+- name: "[lvm] Read whether this LVM follows a devices file, on its own or only for the copy"
+  ansible.builtin.shell: |
+    if grep -qsxF '# BEGIN SAMURAI LVM DATA COPY' /etc/lvm/lvmlocal.conf; then
+      echo only_for_the_copy
+    else
+      lvmconfig --type full devices/use_devicesfile 2>/dev/null || true
+    fi
+  become: true
+  register: lvm_devices_file_use
+  changed_when: false
+  tags: [data_sync, bootstrap, lvm]
+
+- name: "[lvm] Limit the LVM commands of this copy to the destination disk"
+  ansible.builtin.set_fact:
+    lvm_destination_view: >-
+      {{ [] if (lvm_devices_file_use.stdout | trim) == 'use_devicesfile=1' else
+         ['--config', 'devices { use_devicesfile = 0 global_filter = [ "a|^' ~ data_sync_destination ~ '$|", "r|.*|" ] }'] }}
+  tags: [data_sync, bootstrap, lvm]
