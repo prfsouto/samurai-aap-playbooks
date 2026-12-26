@@ -8,6 +8,7 @@ immutable infrastructure workflows.
 
 | Use case | AAP playbook | Inputs and evidence |
 | --- | --- | --- |
+| Collect a Windows inventory using an enrolled certificate | [inventory_collect.yml](playbooks/inventory_collect.yml) | [WinRM inventory](#winrm-inventory) |
 | Update RHEL-family hosts with yum/dnf | [linux_yum_update_with_evidence.yml](playbooks/linux_yum_update_with_evidence.yml) | <a name="linux_yum_update_with_evidenceyml"></a>[Reference](docs/remediation.md#linux_yum_update_with_evidenceyml) |
 | Update specific RPM packages | [linux_yum_targeted_package_update_with_evidence.yml](playbooks/linux_yum_targeted_package_update_with_evidence.yml) | <a name="linux_yum_targeted_package_update_with_evidenceyml"></a>[Reference](docs/remediation.md#linux_yum_targeted_package_update_with_evidenceyml) |
 | Update Debian or Ubuntu hosts | [linux_apt_update_with_evidence.yml](playbooks/linux_apt_update_with_evidence.yml) | <a name="linux_apt_update_with_evidenceyml"></a>[Reference](docs/remediation.md#linux_apt_update_with_evidenceyml) |
@@ -21,6 +22,22 @@ immutable infrastructure workflows.
 <a name="job-template-survey"></a><a name="aap-setup-checklist"></a>
 For the Windows Job Template, see the [survey](docs/remediation.md#job-template-survey)
 and [setup checklist](docs/remediation.md#aap-setup-checklist).
+
+## WinRM inventory
+
+For versioned Windows credentials the inventory Job Template must accept
+the Machine credential and the variables supplied by the control plane.
+The control plane pairs `target_connection_type=samurai_winrm` with
+`target_winrm_fingerprint` for the enrolled host. It requires PowerShell,
+NTLM, port 5986 and `target_winrm_cert_validation=validate`. Keep the
+[connection plugin](playbooks/connection_plugins/samurai_winrm.py) with
+the playbook. A changed certificate requires independent verification
+before enrollment.
+
+Check the job revision and the returned `samurai_functional` facts.
+A successful pinned read records both `winrm_ok` and `winrm_tls_pinned`
+as true. This evidence is specific to inventory collection. It does not
+cover Windows Update or prove that an application is working.
 
 When a playbook supports `ACTION=Check`, use it first on one approved test
 host. Read the playbook reference for side effects. For example, the apt

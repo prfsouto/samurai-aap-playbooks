@@ -21,14 +21,25 @@
 - name: "[inventory_collect] Refuse target aliases outside the engine contract"
   ansible.builtin.assert:
     that:
+      # As extra_vars têm precedência sobre as variáveis locais da próxima verificação.
+      - effective is not defined and forbidden is not defined and inventory_collect_forbidden_connection_vars is not defined
       - target_host is string
       - target_host is match('^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$')
-      - (target_connection_type | default('ssh')) in ['ssh', 'winrm']
+      - (target_connection_type | default('ssh')) in ['ssh', 'winrm', 'samurai_winrm']
       - (target_shell_type | default('sh')) in ['sh', 'powershell']
       - (target_port | default(22) | string) is match('^[0-9]{1,5}$')
       - (target_port | default(22) | int) >= 1 and (target_port | default(22) | int) <= 65535
-      - target_winrm_cert_validation is not defined or ((target_connection_type | default('ssh')) == 'winrm'
+      - target_winrm_cert_validation is not defined or ((target_connection_type | default('ssh')) in ['winrm', 'samurai_winrm']
           and target_winrm_cert_validation in ['ignore', 'validate'])
+      - (target_winrm_fingerprint is defined) == ((target_connection_type | default('ssh')) == 'samurai_winrm')
+      # Os 32 bytes do SHA-256 deixam dois bits zero no último caractere base64.
+      - target_winrm_fingerprint is not defined or (
+          target_winrm_fingerprint is string and target_winrm_fingerprint | length == 50
+          and target_winrm_fingerprint is match('^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$')
+          and (target_port | default(22) | string) == '5986'
+          and (target_shell_type | default('sh')) == 'powershell'
+          and (target_winrm_cert_validation | default('')) == 'validate'
+          and target_login_user is not defined)
       - target_login_user is not defined or (target_login_user is string
           and target_login_user is match('^[A-Za-z_][A-Za-z0-9_.-]{0,63}$') and target_login_user != 'root')
     fail_msg: target aliases are outside the collection contract; nothing was run on the target
@@ -42,16 +53,18 @@
       # Esta play não coleta fatos: ``ansible_facts`` preenchido aqui só pode ter vindo do lançamento.
       - ansible_facts | default({}) | length == 0
       - (effective.ansible_connection | default('')) == (target_connection_type | default('ssh'))
+      - (effective.ansible_samurai_winrm_fingerprint is defined) == (target_winrm_fingerprint is defined)
+      - target_winrm_fingerprint is not defined or effective.ansible_samurai_winrm_fingerprint == target_winrm_fingerprint
       - (effective.ansible_port | default(0) | string) == (target_port | default(22) | string)
       - (effective.ansible_shell_type | default('')) == (target_shell_type | default('sh'))
       - (effective.ansible_user | default(none)) == (target_login_user | default(none))
       - (effective.ansible_host | default(target_host)) == target_host
       # WinRM: transporte e política TLS só os que o add_host derivou; no SSH, nenhum dos dois.
       - (effective.ansible_winrm_transport | default(none))
-          == ('ntlm' if (target_connection_type | default('ssh')) == 'winrm' else none)
+          == ('ntlm' if (target_connection_type | default('ssh')) in ['winrm', 'samurai_winrm'] else none)
       - (effective.ansible_winrm_server_cert_validation | default(none))
           == ((target_winrm_cert_validation | default('ignore'))
-              if (target_connection_type | default('ssh')) == 'winrm' else none)
+              if (target_connection_type | default('ssh')) in ['winrm', 'samurai_winrm'] else none)
     fail_msg: >-
       launch variables would change how the target is reached or elevated
       ({{ forbidden | join(', ') if forbidden | length > 0 else 'connection, port, shell, account, address or facts' }});
@@ -62,5 +75,5 @@
     forbidden: >-
       {{ effective.keys() | select('match', inventory_collect_forbidden_connection_vars) | list }}
     inventory_collect_forbidden_connection_vars: >-
-      ^ansible_(become.*|sudo.*|su_.*|ssh_.*|scp_.*|sftp_.*|password|pass|private_key_file|.*interpreter|shell_executable|executable|remote_tmp|remote_user|pipelining|timeout|paramiko_.*|libssh_.*|psrp_.*|persistent_.*|connection_.*|httpapi_.*|network_.*|module_compression|async_dir|winrm_(?!transport$|server_cert_validation$).*)$
+      ^ansible_(become.*|sudo.*|su_.*|ssh_.*|scp_.*|sftp_.*|password|pass|private_key_file|.*interpreter|shell_executable|executable|remote_tmp|remote_user|pipelining|timeout|paramiko_.*|libssh_.*|psrp_.*|persistent_.*|connection_.*|httpapi_.*|network_.*|module_compression|async_dir|winrm_(?!transport$|server_cert_validation$).*|samurai_winrm_(?!fingerprint$).*)$
   tags: [inventory_collect]
