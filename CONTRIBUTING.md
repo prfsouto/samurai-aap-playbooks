@@ -9,9 +9,11 @@ test dependencies as GitHub Actions.
 python3.14 -m venv ~/venvs/samurai-aap-playbooks
 source ~/venvs/samurai-aap-playbooks/bin/activate
 python -m pip install -r tests/requirements.txt
-export ANSIBLE_COLLECTIONS_PATH="$VIRTUAL_ENV/collections"
-ansible-galaxy collection install -r requirements.yml -p "$ANSIBLE_COLLECTIONS_PATH"
 ```
+
+The collections the playbooks need are already in `collections/`, and
+`ansible.cfg` points to them. See [`collections/README.md`](collections/README.md)
+to add or update one.
 
 Use a localhost inventory to check playbook syntax without running tasks
 or connecting to target machines. Host-pattern warnings for groups

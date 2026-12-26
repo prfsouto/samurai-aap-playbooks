@@ -383,11 +383,12 @@ podman run --rm <ee-image> ansible-galaxy collection list ansible.windows
 needs `pypsrp` instead, and Kerberos auth needs `requests-kerberos`.
 
 **2. Project.** Sync the project after merging (or enable *Update Revision on
-Launch*). The root `requirements.yml` IS honoured — the controller stats
-`roles/requirements.yml`, `collections/requirements.yml` **and** the root
-`requirements.yml`, installing the last one with `ansible-galaxy install -r`,
-which handles roles and collections alike. It only runs when
-**Settings → Jobs → Enable Collection(s) Download** is on.
+Launch*). `ansible.windows` is in this repository, under `collections/`, so the
+sync downloads nothing from Ansible Galaxy. Do not add a `requirements.yml` at
+the root, in `roles/` or in `collections/`: the controller would install it on
+every sync, and with Galaxy down no job would start (HTTP 503 on 26 Dec 2026).
+The controller reads `collections_path` from `ansible.cfg` to find the folder;
+the older key `collections_paths` is ignored.
 
 **3. Credential.** A Machine credential whose user belongs to the local
 Administrators group on the targets. It injects `ansible_user` /
