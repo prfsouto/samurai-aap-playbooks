@@ -21,6 +21,9 @@ SECOND_OFFER = dict(EMPTY, updates={"v": OTHER}, found_update_count=1)
 TWO_OFFERS = dict(EMPTY, updates={"u": dict(ITEM, installed=False), "v": OTHER}, found_update_count=2)
 PARTIAL = dict(INSTALLED, updates={"u": ITEM, "v": OTHER}, found_update_count=2, reboot_required=True)
 ERROR = dict(EMPTY, failed=True, msg="Windows Update service unavailable")
+CHECK = {"status": "complete", "selection": "default", "computer": "testhost", "update_count": 0,
+         "updates": [], "reboot_required": False, "host": {"product": "Microsoft Windows Server 2016 Datacenter",
+         "version": "10.0.14393", "architecture": "64-bit", "build": "14393", "ubr": 9784, "installation_type": "Server"}}
 
 
 @pytest.fixture(scope="module")
@@ -54,6 +57,7 @@ def run(tmp_path_factory):
                 task["ansible.builtin.debug"] = {"msg": arguments["content"]}
     update["tasks"] = [block]
     update["vars"].update(execution_started_at="fixture", reboot_required_before="not_required",
+                          ansible_hostname="testhost", ansible_distribution_version="10.0.14393.0",
                           hotfixes_before={"stdout_lines": []}, evidence_dir="fixture")
     update["serial"] = "100%"
     cases = {
@@ -81,8 +85,8 @@ def run(tmp_path_factory):
         "disappeared": {"wu_install": EMPTY},
         "unreachable": {"wu_search_after": {"unreachable": True}},
         "after_unknown": {"reboot_after_raw": {"stdout": ""}},
-        "check_empty": {"wu_search_before": EMPTY},
-        "check_incomplete": {"wu_search_before": {}},
+        "check_empty": {"wu_check_query": {"result": CHECK}},
+        "check_incomplete": {"wu_check_query": {"result": dict(CHECK, update_count=1)}},
     }
     hosts = {name: {"ansible_connection": "local", "ACTION": "Check" if name.startswith("check_") else "Apply",
                     "allow_reboot": name.startswith("reboot_"),

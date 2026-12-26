@@ -602,8 +602,41 @@
           become_method: ansible.builtin.runas
           become_user: SYSTEM
           register: wu_search_before
+          when: wu_action == 'Apply'
           ignore_errors: true  # Preserve failed and the module's receipt for the host summary.
           ignore_unreachable: true
+
+        - name: "Collect the Windows Update Agent inventory without installing"
+          ansible.windows.win_powershell:
+            script: "{{ lookup('ansible.builtin.file', playbook_dir + '/files/windows_update_check.ps1') }}"
+            depth: 6
+            parameters:
+              ServerSelection: "{{ wu_server_selection }}"
+              Categories: "{{ wu_category_list }}"
+              ExcludeKB: "{{ wu_reject_list }}"
+          become: "{{ wu_become_system }}"
+          become_method: ansible.builtin.runas
+          become_user: SYSTEM
+          register: wu_check_query
+          when: wu_action == 'Check'
+          ignore_errors: true
+          ignore_unreachable: true
+          no_log: true
+
+        - name: "Bind the measured Windows Update inventory to the target facts"
+          ansible.builtin.set_fact:
+            wu_check_inventory: >-
+              {{ wu_check_query | samurai_wu_check_inventory(
+                 ansible_hostname, ansible_distribution_version, wu_server_selection,
+                 groups['samurai_win_update_targets'] | length, wu_reject_list) }}
+          when: wu_action == 'Check'
+          no_log: true
+
+        - name: "Project the selected Check results for the existing evidence"
+          ansible.builtin.set_fact:
+            wu_search_before: "{{ wu_check_inventory | samurai_wu_check_search }}"
+          when: wu_action == 'Check'
+          no_log: true
 
         - name: "Record that the host became unreachable (update search)"
           ansible.builtin.set_fact:
@@ -1275,7 +1308,9 @@
         - name: "Write summary.json"
           ansible.windows.win_copy:
             dest: "{{ evidence_dir }}\\summary.json"
-            content: "{{ host_summary | to_nice_json }}\n"
+            content: >-
+              {{ (host_summary | combine({'windows_update_inventory': wu_check_inventory})
+                  if wu_action == 'Check' and wu_check_inventory is defined else host_summary) | to_nice_json }}
           register: wu_summary_write
           ignore_errors: true
           ignore_unreachable: true
@@ -1389,6 +1424,15 @@
           samurai_shield_result: "{{ samurai_shield_result }}"
         aggregate: false
         per_host: false
+
+    - name: "Publish the bounded Windows Update Check artifact"
+      ansible.builtin.set_stats:
+        data:
+          samurai_windows_update_check: "{{ samurai_shield_result | samurai_wu_check_artifact(hostvars) }}"
+        aggregate: false
+        per_host: false
+      when: samurai_shield_result.action == 'Check'
+      no_log: true
 
     # #50 — este play NÃO falha mais o localhost. localhost é o único host do
     # play: falhá-lo fecha o batch como "inteiro falhado" e o ansible-core
