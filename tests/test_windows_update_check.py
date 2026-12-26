@@ -10,6 +10,7 @@ import sys
 
 import pytest
 import yaml
+from ansible.plugins.loader import init_plugin_loader, module_loader
 
 ROOT = Path(__file__).resolve().parents[1] / "playbooks"
 sys.path.insert(0, str(ROOT / "filter_plugins"))
@@ -71,6 +72,8 @@ $reports | ConvertTo-Json -Depth 9 -Compress
 def reports():
     if not PWSH:
         pytest.skip("PowerShell is required for WUA fixtures")
+    # The in-process projection needs the same collection loader as ansible-playbook.
+    init_plugin_loader()
     result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", SAMPLE],
                             env=dict(os.environ, CHECK_SCRIPT=str(SCRIPT)), capture_output=True,
                             text=True, timeout=40)
@@ -80,9 +83,6 @@ def reports():
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is required for WUA fixtures")
 def test_check_exclusions_match_the_installed_win_updates(reports):
-    from ansible.plugins.loader import init_plugin_loader, module_loader
-
-    init_plugin_loader()
     module = Path(module_loader.find_plugin("ansible.windows.win_updates", mod_type=".ps1"))
     content = module.read_bytes()
     if hashlib.sha256(content).hexdigest() != PARITY_SHA256:
