@@ -11,8 +11,10 @@ from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.consistency_boot import FstabBootFence, BootFenceRejected
 from ansible.module_utils.consistency_identity import SourceIdentityRejected, source_disk_bindings
 from ansible.module_utils.consistency_lease import FenceRejected, FilesystemFence, Journal, LinuxFilesystem
+from ansible.module_utils.consistency_services import Services, ServicesRejected
 from ansible.module_utils.consistency_units import (UNIT_ACTIONS, UnitJournal, UnitRejected, prove_units,
                                                     start_units, stop_units, validate_units)
+from ansible.module_utils.system_disk_copy import CopyRefused, arrive
 
 
 class UnitPorts:
@@ -26,9 +28,9 @@ class UnitPorts:
         self.monotonic = time.monotonic
         self.sleep = time.sleep
 
-    def run(self, argv):
+    def run(self, argv, text=None):
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=600, check=False)
+            done = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=600, check=False)
         except FileNotFoundError:
             return 127, '', 'command not found'
         except subprocess.TimeoutExpired:
@@ -195,11 +197,16 @@ def main():
                        for name in (unit, unit + '.d', 'mount.d')):
                     raise FenceRejected('Custom mount boot unit prevents a verified read-only boot fence')
         filesystem = LinuxFilesystem(lambda: observed_mounts(module, azure_disks), make_writable, FstabBootFence(resolve_uuid=lambda source: resolve_boot_uuid(module, source)), make_readonly)
+        # A troca que copia o disco do sistema diz as pastas; sem elas a cerca é só dos volumes.
+        copied = module.params['command']['parameters'].get('system_disk')
         fence = FilesystemFence(store=journal, filesystem=filesystem,
-                                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+                                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                                services=None if copied is None else Services(
+                                    UnitPorts().run, journal.directory, folders=copied['folders'] + copied['files'],
+                                    exclude=copied['exclude'], arrive=arrive))
         evidence = fence.execute(module.params['command'])
         module.exit_json(changed=bool(journal.mutations or filesystem.mutations), consistency_observation=evidence)
-    except (FenceRejected, BootFenceRejected, OSError, ValueError, KeyError, TypeError) as exc:
+    except (FenceRejected, BootFenceRejected, ServicesRejected, CopyRefused, OSError, ValueError, KeyError, TypeError) as exc:
         module.fail_json(changed=bool(journal.mutations or getattr(filesystem, "mutations", 0)), msg=str(exc),
                          source_state=getattr(exc, 'source_state', None))
     finally:

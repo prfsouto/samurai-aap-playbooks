@@ -1,0 +1,125 @@
+---
+# O disco do sistema de B vem da imagem; aqui chegam os arquivos que o cliente guardava no de A. A foto vira um volume
+# efêmero anexado a B, montado só para leitura. Uma passagem com A gravando, outra com os serviços de A parados.
+
+- name: "[data_sync] Require the system disk copy opened by the Engine"
+  ansible.builtin.assert:
+    that:
+      - organization_id | default(0) | int > 0
+      - campaign_system_disk.stage in ['seed', 'final']
+      - campaign_system_disk.replication_execution_id | default('') | regex_search('^[A-Za-z0-9._-]+$') is not none
+      - campaign_system_disk.source_volume_stable_id | default('') | length > 0
+      - campaign_system_disk.source_snapshot | default('') | length > 0
+      - campaign_system_disk.plan is mapping
+    quiet: true
+  tags: [data_sync, guard]
+
+- name: "[data_sync] Point the cloud steps at the system disk of the source"
+  ansible.builtin.set_fact:
+    data_sync_execution_id: "{{ campaign_system_disk.replication_execution_id }}"
+    data_sync_source_snapshot: "{{ campaign_system_disk.source_snapshot }}"
+    data_sync_cloud_volume_id: ""
+    data_sync_volume_check: {}
+    data_sync_cloud_residue: []
+    data_sync_cloud_residue_reason: ""
+    data_sync_cleanup_failed: false
+  tags: [data_sync]
+
+- name: "[data_sync] Copy the system disk files, cleaning up on any failure"
+  block:
+    - name: "[data_sync] Resolve the system disk from its snapshot"
+      ansible.builtin.include_tasks: cloud_source.yml
+
+    - name: "[data_sync] Copy the files the source keeps on its system disk"
+      samurai_system_disk:
+        device: "{{ data_sync_source }}"
+        stage: "{{ campaign_system_disk.stage }}"
+        plan: "{{ campaign_system_disk.plan }}"
+        captured_at: "{{ campaign_system_disk.captured_at }}"
+        resume: "{{ (campaign_configuration_record | default({})).active_units | default([]) }}"
+        # O mesmo coletor que montou a lista da página: a lista e a cópia não podem discordar.
+        collector: "{{ lookup('ansible.builtin.file', role_path ~ '/../inventory_collect/files/collect_system_disk_data.py') }}"
+        mounts: "{{ lookup('ansible.builtin.file', role_path ~ '/../inventory_collect/files/collect_service_data_mounts.py') }}"
+      become: "{{ data_sync_become | bool }}"
+      # Uma cópia longa não pode depender de uma única conexão aberta.
+      async: "{{ data_sync_timeout_seconds | int }}"
+      poll: 5
+      register: data_sync_system_copy
+
+    - name: "[data_sync] Publish the result of the system disk copy"
+      register: campaign_volume_publication
+      ansible.builtin.set_stats:
+        aggregate: true
+        data:
+          data_sync_volume_results:
+            - replication_execution_id: "{{ campaign_system_disk.replication_execution_id }}"
+              source_volume_stable_id: "{{ campaign_system_disk.source_volume_stable_id }}"
+              stage: "{{ campaign_system_disk.stage }}"
+              succeeded: true
+              bytes_copied: "{{ data_sync_system_copy.copy.bytes_copied | int }}"
+              source_digest: "{{ data_sync_system_copy.copy.source_digest }}"
+              source_digest_algorithm: "{{ data_sync_system_copy.copy.digest_algorithm }}"
+              source_digest_measured_at: "{{ data_sync_system_copy.copy.measured_at }}"
+              destination_digest: "{{ data_sync_system_copy.copy.destination_digest }}"
+              destination_digest_algorithm: "{{ data_sync_system_copy.copy.digest_algorithm }}"
+              destination_digest_measured_at: "{{ data_sync_system_copy.copy.measured_at }}"
+              system_disk: "{{ data_sync_system_copy.copy }}"
+
+    - name: "[data_sync] Retain the result for the current campaign member"
+      ansible.builtin.set_fact:
+        campaign_data_sync_volume_results: >-
+          {{ campaign_data_sync_volume_results | default([])
+             + campaign_volume_publication.ansible_stats.data.data_sync_volume_results }}
+
+    # A primeira passagem se repete na segunda: só a última exige os dois lados iguais.
+    - name: "[data_sync] Require the same files on both servers after the last pass"
+      ansible.builtin.assert:
+        that: data_sync_system_copy.copy.different | length == 0
+        fail_msg: >-
+          Files of the source system disk arrived different on the new server:
+          {{ data_sync_system_copy.copy.different | join(', ') }}
+        quiet: true
+      when: campaign_system_disk.stage == 'final'
+  always:
+    - name: "[data_sync] Destroy the ephemeral copy of the system disk"
+      block:
+        - name: "[data_sync] Run the cloud cleanup of the system disk"
+          ansible.builtin.include_tasks: cloud_cleanup.yml
+          when: data_sync_cloud_volume_id | default('') | length > 0
+      rescue:
+        - name: "[data_sync] System disk cleanup failed: keep the residue visible"
+          ansible.builtin.set_fact:
+            data_sync_cloud_residue: "{{ [data_sync_cloud_volume_id] }}"
+            data_sync_cloud_residue_reason: "limpeza da nuvem falhou antes de confirmar a remoção"
+            data_sync_cleanup_failed: true
+
+    - name: "[data_sync] Declare what the system disk copy left behind"
+      ansible.builtin.set_fact:
+        campaign_data_sync_residues: >-
+          {{ (campaign_data_sync_residues | default([])
+              + (data_sync_cloud_residue | default([]) | map('regex_replace', '^', 'volume efêmero ') | list)) | unique | list }}
+        campaign_data_sync_used_cloud_source: true
+        campaign_data_sync_tracked_resources: >-
+          {{ campaign_data_sync_tracked_resources | default([]) + ([
+               {'kind': 'ephemeral_source_volume', 'identifier': data_sync_cloud_volume_id,
+                'expected_disposition': 'must_be_deleted_before_commit', 'actual_state': data_sync_volume_left},
+               {'kind': 'transient_attachment', 'identifier': data_sync_cloud_volume_id ~ ':' ~ new_hostname,
+                'expected_disposition': 'must_be_deleted_before_commit',
+                'actual_state': 'absent' if data_sync_volume_left == 'absent' else 'unknown'}
+             ] if data_sync_cloud_volume_id | default('') | length > 0 else []) }}
+      vars:
+        data_sync_volume_left: >-
+          {{ 'unknown' if data_sync_volume_check.volumes | default(none) | type_debug != 'list'
+             else 'present' if data_sync_volume_check.volumes | length > 0 else 'absent' }}
+
+    - name: "[data_sync] Publish what the system disk copy left behind"
+      ansible.builtin.set_stats:
+        data:
+          data_sync_residues: "{{ campaign_data_sync_residues }}"
+
+    - name: "[data_sync] Fail the stage when the ephemeral volume stayed"
+      ansible.builtin.assert:
+        that: not (data_sync_cleanup_failed | bool)
+        fail_msg: "ephemeral volume {{ data_sync_cloud_volume_id }} survived cleanup ({{ data_sync_cloud_residue_reason }})"
+        quiet: true
+  tags: [data_sync, cloud]
