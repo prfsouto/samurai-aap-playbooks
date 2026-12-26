@@ -1,5 +1,5 @@
 # Mensagens de falha deste arquivo chegam à tela do produto: ficam em inglês.
-# Interpretador temporário da ORIGEM RHEL 8 sem Python 3.9/3.11 aceito (D90 saída 3b; D91 vida da pausa; S2 reuso seguro).
+# Interpretador temporário da ORIGEM sem Python que o Ansible aceite, como o RHEL 8 (D90 saída 3b; D91 vida da pausa; S2 reuso seguro).
 # Nada é instalado no alvo: o python3.12 e as dependências que faltam são baixados com
 # `dnf install --downloadonly` para um diretório isolado, verificados com `rpm -K` (assinatura
 # pelas chaves JÁ importadas na origem; nenhuma chave é importada) e extraídos com rpm2cpio|cpio.
@@ -94,13 +94,12 @@
       ansible.builtin.set_fact:
         samurai_source_interpreter_evidence: "{{ samurai_source_interpreter_evidence | combine({'reused': samurai_source_reused | bool, 'reuse_rejected_reason': samurai_reuse_rejected_reason}) }}"
 
-    - name: "Source temporary interpreter: check prerequisites on the RHEL 8 source"
+    - name: "Source temporary interpreter: check prerequisites on the source"
       ansible.builtin.raw: |
         export LC_ALL=C
         for c in dnf rpm rpm2cpio cpio sha256sum df awk grep find stat; do
           command -v "$c" >/dev/null 2>&1 || { echo "falta a ferramenta $c no alvo"; exit 3; }
         done
-        grep -Eq '^Red Hat Enterprise Linux (.* )?release 8[.]' /etc/redhat-release 2>/dev/null || { echo "o alvo não é RHEL 8"; exit 4; }
         livre=$(df -Pk /var/tmp | awk 'NR==2 {print $4}')
         [ "${livre:-0}" -ge 1048576 ] || { echo "menos de 1 GiB livre em /var/tmp"; exit 5; }
       register: samurai_source_prereq
@@ -172,7 +171,7 @@
       ansible.builtin.assert:
         that:
           - samurai_source_download.rc == 0
-        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ (samurai_source_download.stdout | default('') | trim) or 'download falhou sem motivo reportado' }}"
+        fail_msg: "Source has no supported Python and the temporary interpreter could not be prepared: {{ samurai_python_missing }}. Its repositories did not deliver python3.12: {{ (samurai_source_download.stdout | default('') | trim) or 'no reason reported' }}"
         quiet: true
       when: not (samurai_source_reused | bool)
 

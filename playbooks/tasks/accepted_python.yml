@@ -1,0 +1,34 @@
+---
+# Escolhe, entre os Python que o servidor oferece, um com que este Ansible roda módulos. A lista aceita é a do
+# próprio Ansible instalado. Só usa `raw`, que não depende de Python, e não instala nada.
+# Publica `samurai_python_found`, `consistency_python.stdout` (o caminho) e `samurai_python_missing` (o que falta).
+- name: "Choose the server Python this Ansible accepts"
+  vars:
+    samurai_ansible_pythons: "{{ lookup('ansible.builtin.config', 'INTERPRETER_PYTHON_FALLBACK') | select('match', '^python3[.][0-9]+$') | list }}"
+  block:
+    - name: Require a list of Python versions from this Ansible
+      ansible.builtin.assert:
+        that: samurai_ansible_pythons | length > 0
+        fail_msg: "This Ansible names no python3.N in INTERPRETER_PYTHON_FALLBACK, so the server Python cannot be chosen"
+        quiet: true
+
+    # O 3.11 e o 3.9 vêm primeiro porque são os que o produto já usava. O python3.12 que um job interrompido deixou na
+    # candidata é do controlador: before.txt existe e não o lista.
+    - name: Select a supported source Python without changing the system interpreter
+      ansible.builtin.raw: |
+        for name in {{ (['python3.11', 'python3.9'] | select('in', samurai_ansible_pythons) | list + samurai_ansible_pythons) | join(' ') }}; do
+          if [ "$name" = python3.12 ] && [ -e /var/tmp/samurai-controller-before.txt ] && ! grep -qx python3.12 /var/tmp/samurai-controller-before.txt; then continue; fi
+          if "/usr/bin/$name" -c 'import json' >/dev/null 2>&1; then echo "/usr/bin/$name"; exit 0; fi
+        done
+        ls /usr/bin | grep -x 'python3[.][0-9]*'
+        exit 1
+      register: consistency_python
+      changed_when: false
+      failed_when: >-
+        consistency_python.rc not in [0, 1]
+        or (consistency_python.rc == 0 and consistency_python.stdout | trim is not match('^/usr/bin/python3[.][0-9]+$'))
+
+    - name: Record whether the target has a supported source Python
+      ansible.builtin.set_fact:
+        samurai_python_found: "{{ consistency_python.rc == 0 and consistency_python.stdout | trim is match('^/usr/bin/python3[.][0-9]+$') }}"
+        samurai_python_missing: "this server has {{ (consistency_python.stdout | trim).splitlines() | join(', ') or 'no Python 3' }}, and Ansible needs {{ samurai_ansible_pythons | last }} to {{ samurai_ansible_pythons | first }}"

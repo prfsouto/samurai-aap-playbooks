@@ -26,25 +26,9 @@
   tasks:
     - name: Run the Linux consistency action under a verified interpreter
       block:
-        - name: Select a supported source Python without changing the system interpreter
-          ansible.builtin.raw: |
-            for candidate in /usr/bin/python3.11 /usr/bin/python3.9; do
-              if [ -x "$candidate" ] && "$candidate" -c 'import sys; assert sys.version_info >= (3, 9)' >/dev/null 2>&1; then
-                printf '%s\n' "$candidate"
-                exit 0
-              fi
-            done
-            exit 1
-          register: consistency_python
-          changed_when: false
-          # rc 1 na origem = sem Python aceito: não é falha, segue para o interpretador temporário (D90).
-          failed_when: >-
-            not (samurai_on_candidate | bool)
-            and (consistency_python.rc not in [0, 1] or (consistency_python.rc == 0 and consistency_python.stdout | trim not in ['/usr/bin/python3.11', '/usr/bin/python3.9']))
-          when: samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
-        - name: Record whether the target has a supported source Python
-          ansible.builtin.set_fact:
-            samurai_python_found: "{{ consistency_python.rc == 0 and consistency_python.stdout | trim in ['/usr/bin/python3.11', '/usr/bin/python3.9'] }}"
+        # Sem Python aceito não é falha: a origem segue para o interpretador temporário (D90) e a candidata, para o de controle.
+        - name: Look for a Python this Ansible accepts on the target
+          ansible.builtin.include_tasks: tasks/accepted_python.yml
           when: samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
         - name: Pin the verified source Python for this job
           ansible.builtin.set_fact:
@@ -53,15 +37,15 @@
           when:
             - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
             - samurai_python_found | bool
-        # Origem RHEL 8 sem 3.9/3.11 (D90 e D91): interpretador temporário isolado, reusado pela pausa.
-        - name: Prepare or reuse an isolated temporary interpreter on a RHEL 8 source without a supported Python
+        # Origem sem Python aceito (D90 e D91): interpretador temporário isolado, reusado pela pausa.
+        - name: Prepare or reuse an isolated temporary interpreter on a source without a supported Python
           ansible.builtin.include_tasks: tasks/source_temporary_python.yml
           when:
             - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
             - not (samurai_on_candidate | bool)
             - not (samurai_python_found | bool)
-        # Candidata RHEL 8 sem 3.9/3.11: interpretador de controle 3.12, só para este job (D43).
-        - name: Install the controller interpreter on a RHEL 8 candidate without a supported Python
+        # Candidata sem Python aceito: interpretador de controle 3.12, só para este job (D43).
+        - name: Install the controller interpreter on a candidate without a supported Python
           ansible.builtin.include_tasks: tasks/candidate_controller_python.yml
           vars:
             samurai_controller_mode: install
@@ -72,17 +56,7 @@
             - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
             - samurai_on_candidate | bool
             - not (samurai_python_found | bool)
-        - name: Require the RHEL 8 candidate to accept the controller interpreter
-          ansible.builtin.assert:
-            that:
-              - samurai_candidate_rhel8 | default(false) | bool
-            fail_msg: "Candidata sem Python 3.9/3.11 fora do RHEL 8: sem interpretador de controle para a ação de candidata."
-            quiet: true
-          when:
-            - samurai_consistency_command.parameters.platform | default('linux') != 'windows_server'
-            - samurai_on_candidate | bool
-            - not (samurai_python_found | bool)
-        - name: Pin the controller interpreter for the RHEL 8 candidate job
+        - name: Pin the controller interpreter for the candidate job
           ansible.builtin.set_fact:
             ansible_python_interpreter: /usr/bin/python3.12
             samurai_expected_interpreter: /usr/bin/python3.12
@@ -147,7 +121,7 @@
             msg: "{{ ansible_failed_result.msg | default('Governed consistency failed; see samurai_consistency_failure') }}"
       # Sempre: a remoção do diretório depende do estado da pausa (D91), não só do sucesso do job.
       always:
-        - name: Remove the controller interpreter from the RHEL 8 candidate
+        - name: Remove the controller interpreter from the candidate
           ansible.builtin.include_tasks: tasks/candidate_controller_python.yml
           vars:
             samurai_controller_mode: remove
