@@ -304,12 +304,34 @@ the inventory. Use the authenticated AAP job and target to bind that result.
 
 ### Windows inputs
 
-The normal remediation call only needs `HOSTNAMES` + `ACTION`. Everything else
+The legacy WinRM and PSRP paths accept `HOSTNAMES` and `ACTION`. Everything else
 (`ALLOW_REBOOT`, `WU_CATEGORIES`, `EXCLUDE_KB`, `WU_SERVER_SELECTION`,
 `BECOME_SYSTEM`, `LOG_LEVEL`, connection overrides, …) is optional with a working
 default — see
 [windows_update.sample_extra_vars.yml](../playbooks/windows_update.sample_extra_vars.yml)
-for the full contract and the header of the playbook for details.
+and the header of the playbook for details.
+
+#### Enrolled WinRM certificates
+
+For a managed Windows connection, the control plane selects
+[`samurai_winrm`](../playbooks/connection_plugins/samurai_winrm.py) and sends
+`WIN_CONNECTION=samurai_winrm`, `WIN_PORT=5986`, `WIN_TRANSPORT=ntlm`
+and `WIN_CERT_VALIDATION=validate`. It provides `target_winrm_fingerprints`
+as a mapping from each exact host name or address in `HOSTNAMES` to its
+enrolled SHA-256 certificate fingerprint. Keep this mapping out of the survey
+and supply the account through the AAP Machine credential.
+
+The playbook checks the full group and each host's effective connection
+before contacting any target. An incomplete mapping, duplicate target,
+unexpected group member or conflicting connection setting stops the batch.
+Every new TLS connection, including a reconnect after a reboot, must present
+the enrolled certificate. Verify a replacement independently before enrollment.
+
+For a complete `Check` read over this connection,
+`samurai_windows_update_check.hosts[]` includes `winrm_tls_pinned: true`
+for that host. This field is absent on incomplete reads and legacy connections.
+It describes the transport used to query Windows Update. Installation and
+reboot still require separate evidence.
 
 ### Job Template survey
 

@@ -144,10 +144,19 @@ def check_artifact(summary, hostvars):
     hosts = []
     for item in summary["hosts"]:
         name = item["host"]
-        inventory = hostvars[name].get("wu_check_inventory") or _missing(
+        effective = hostvars[name]
+        inventory = effective.get("wu_check_inventory") or _missing(
             item["server_selection"], "not_run", "unavailable"
         )
-        hosts.append({"host": name, "windows_update_inventory": inventory})
+        row = {"host": name, "windows_update_inventory": inventory}
+        if (inventory["status"] == "complete" and effective.get("WIN_CONNECTION") == "samurai_winrm"
+                and effective.get("ansible_connection") == "samurai_winrm"):
+            pins = effective.get("target_winrm_fingerprints")
+            pin = effective.get("ansible_samurai_winrm_fingerprint")
+            if (isinstance(pins, Mapping) and isinstance(pin, str)
+                    and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]", pin) and pins.get(name) == pin):
+                row["winrm_tls_pinned"] = True
+        hosts.append(row)
     complete = (hosts and summary["status"] == "completed" and not summary["hosts_without_summary"]
                 and all(item["windows_update_inventory"]["status"] == "complete" for item in hosts))
     doc = {"schema": "samurai.windows_update_check/v1", "action": "Check",

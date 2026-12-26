@@ -40,7 +40,10 @@
 #     runas. Required to avoid the WinRM double-hop when the host must reach a
 #     WSUS server or Microsoft Update over the network. Set false only when the
 #     connection already uses CredSSP/Kerberos delegation.
-#   WIN_CONNECTION (winrm|psrp, default winrm), WIN_PORT (default: plugin
+#   WIN_CONNECTION=samurai_winrm requires target_winrm_fingerprints keyed by
+#     each exact HOSTNAMES entry, WIN_PORT=5986, WIN_TRANSPORT=ntlm and
+#     WIN_CERT_VALIDATION=validate. Only the control plane supplies these.
+#   Legacy WIN_CONNECTION (winrm|psrp, default winrm), WIN_PORT (default: plugin
 #     default = 5986/HTTPS), WIN_TRANSPORT (winrm auth, e.g. ntlm/kerberos/
 #     credssp), WIN_CERT_VALIDATION (default "ignore") — connection settings
 #     applied to the hosts created from HOSTNAMES.
@@ -99,6 +102,23 @@
     wu_action: "{{ (ACTION | default('') | string | trim) or 'Check' }}"
     wu_log_level: "{{ (LOG_LEVEL | default('') | string | trim) or 'package' }}"
   tasks:
+    - name: "Validate enrolled WinRM certificates for the requested hosts"
+      ansible.builtin.assert:
+        that:
+          - (WIN_CONNECTION | default('')) == 'samurai_winrm'
+          - (WIN_PORT | default('') | string) == '5986'
+          - (WIN_TRANSPORT | default('')) == 'ntlm'
+          - (WIN_CERT_VALIDATION | default('')) == 'validate'
+          - samurai_target_hosts is not defined and ansible_samurai_winrm_fingerprint is not defined
+          - wu_hostnames == (HOSTNAMES | trim)
+          - HOSTNAMES | samurai_wu_tls_targets(target_winrm_fingerprints | default(none))
+        quiet: true
+      when: >-
+        target_winrm_fingerprints is defined or ansible_samurai_winrm_fingerprint is defined or
+        (WIN_CONNECTION | default('') | string | trim).split('.')[-1] == 'samurai_winrm' or
+        (ansible_connection | default('') | string | trim).split('.')[-1] == 'samurai_winrm'
+      no_log: true
+
     - name: "Validate HOSTNAMES is provided"
       ansible.builtin.fail:
         msg: "HOSTNAMES extra-var is required (single host, IP, or space/comma-separated list)."
@@ -137,7 +157,7 @@
         # Hosts created with add_host do not inherit connection vars from the
         # AAP inventory, and the global default is SSH — so the Windows
         # transport must be pinned here. User/password come from the AAP
-        # Machine credential (injected as ansible_user/ansible_password).
+        # Machine credential supplied by the controller.
         # For PSRP pass WIN_CONNECTION=psrp; the ansible_winrm_* vars below are
         # then ignored (psrp uses ansible_psrp_*).
         # `or omit` (not `default(omit)`) so a blank survey field drops the
@@ -147,8 +167,19 @@
         ansible_port: "{{ (WIN_PORT | default('') | string | trim) or omit }}"
         ansible_winrm_transport: "{{ (WIN_TRANSPORT | default('') | string | trim) or omit }}"
         ansible_winrm_server_cert_validation: "{{ (WIN_CERT_VALIDATION | default('') | string | trim) or 'ignore' }}"
+        ansible_shell_type: "{{ 'powershell' if target_winrm_fingerprints is defined else omit }}"
+        ansible_samurai_winrm_fingerprint: "{{ target_winrm_fingerprints[item] if target_winrm_fingerprints is defined else omit }}"
       loop: "{{ samurai_target_hosts }}"
       changed_when: false
+      no_log: "{{ target_winrm_fingerprints is defined }}"
+
+    - name: "Verify the effective Windows Update connections before contacting any target"
+      ansible.builtin.assert:
+        that:
+          - target_winrm_fingerprints | samurai_wu_tls_inventory(groups['samurai_win_update_targets'] | default([]), hostvars)
+        quiet: true
+      when: target_winrm_fingerprints is defined
+      no_log: true
 
     - name: "Show resolved target hosts"
       ansible.builtin.debug:

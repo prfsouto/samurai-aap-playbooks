@@ -178,9 +178,12 @@ def test_missing_summary_and_unavailable_query_cannot_be_reported_as_complete():
     assert "sensitive" not in json.dumps(doc)
 
 
-@pytest.mark.parametrize("mode", ["success", "empty", "partial", "offline"])
-def test_controller_publishes_one_bound_artifact_with_sanitized_host_results(tmp_path, reports, mode):
-    _, update, aggregate, _ = yaml.safe_load(PLAYBOOK.read_text())
+@pytest.mark.parametrize("mode,pinned", [
+    ("success", False), ("empty", False), ("partial", False), ("offline", False),
+    ("empty", True), ("partial", True),
+])
+def test_controller_publishes_one_bound_artifact_with_sanitized_host_results(tmp_path, reports, mode, pinned):
+    bootstrap, update, aggregate, _ = yaml.safe_load(PLAYBOOK.read_text())
     block = update["tasks"][-1]
     steps = block["block"]
     native = next(i for i, task in enumerate(steps) if task.get("register") == "wu_check_query")
@@ -202,20 +205,67 @@ def test_controller_publishes_one_bound_artifact_with_sanitized_host_results(tmp
         "ansible.builtin.copy": {"dest": str(output), "content": "{{ published.ansible_stats | to_json }}"},
     }]
     path = tmp_path / "local.yml"
-    path.write_text(yaml.safe_dump([update, aggregate]))
+    path.write_text(yaml.safe_dump([bootstrap, update, aggregate] if pinned else [update, aggregate]))
     inventory = tmp_path / "inventory"
-    inventory.write_text("[samurai_win_update_targets]\nlab-target ansible_connection=local\n")
+    extra = []
+    pin = "SHA256:" + "A" * 43
+    if pinned:
+        inventory.write_text("localhost ansible_connection=local\n")
+        args = tmp_path / "launch.json"
+        args.write_text(json.dumps({
+            "HOSTNAMES": "lab-target", "WIN_CONNECTION": "samurai_winrm", "WIN_PORT": "5986",
+            "WIN_TRANSPORT": "ntlm", "WIN_CERT_VALIDATION": "validate",
+            "target_winrm_fingerprints": {"lab-target": pin},
+        }))
+        extra = ["-e", "@" + str(args)]
+    else:
+        inventory.write_text("[samurai_win_update_targets]\nlab-target ansible_connection=local\n")
     env = dict(os.environ, ANSIBLE_FILTER_PLUGINS=str(ROOT / "filter_plugins"),
+               ANSIBLE_CONNECTION_PLUGINS=str(ROOT / "connection_plugins"),
                ANSIBLE_LOCAL_TEMP=str(tmp_path / "ansible"))
-    result = subprocess.run([sys.executable, "-m", "ansible.cli.playbook", "-i", str(inventory), str(path)],
+    result = subprocess.run([sys.executable, "-m", "ansible.cli.playbook", "-i", str(inventory), str(path), *extra],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stdout[-1250:] + result.stderr[-850:]
     stats = json.loads(output.read_text())
     assert not stats["per_host"] and not stats["aggregate"]
     inventory = _inventory(reports[mode], excludes=["KB1234562", "Preview"])
+    assert pin not in result.stdout + result.stderr + output.read_text()
+    receipt = {"host": "lab-target", "windows_update_inventory": inventory}
+    if pinned and inventory["status"] == "complete":
+        receipt["winrm_tls_pinned"] = True
     assert stats["data"]["samurai_windows_update_check"] == {
         "schema": "samurai.windows_update_check/v1", "action": "Check",
         "status": "completed" if inventory["status"] == "complete" else "failed",
-        "hosts": [{"host": "lab-target", "windows_update_inventory": inventory}], "hosts_without_summary": [],
+        "hosts": [receipt], "hosts_without_summary": [],
     }
     assert "private details" not in output.read_text()
+
+
+def test_check_artifact_only_confirms_completed_reads_through_each_hosts_enrolled_certificate(reports):
+    pins = {"win-1": "SHA256:" + "A" * 43, "win-2": "SHA256:" + "B" * 42 + "A"}
+    bound = {
+        name: {"WIN_CONNECTION": "samurai_winrm", "target_winrm_fingerprints": pins,
+               "ansible_connection": "samurai_winrm", "ansible_samurai_winrm_fingerprint": pin,
+               "wu_check_inventory": _inventory(reports["empty"])}
+        for name, pin in pins.items()
+    }
+    summary = {"hosts": [{"host": name, "server_selection": "managed_server"} for name in pins],
+               "status": "completed", "hosts_without_summary": []}
+    doc = check_artifact(summary, bound)
+    assert [row["winrm_tls_pinned"] for row in doc["hosts"]] == [True, True]
+    assert not any(pin in json.dumps(doc) for pin in pins.values())
+    malformed = "SHA256:" + "A" * 42 + "B"
+    for overrides in (
+        {"target_winrm_fingerprints": {**pins, "win-2": malformed},
+         "ansible_samurai_winrm_fingerprint": malformed},
+        {"wu_check_inventory": _inventory(reports["offline"])},
+        {"wu_check_inventory": _inventory(reports["partial"])},
+        {"wu_check_inventory": None},
+        {"ansible_connection": "winrm"},
+        {"ansible_samurai_winrm_fingerprint": pins["win-1"]},
+        {"WIN_CONNECTION": "psrp"},
+        {"target_winrm_fingerprints": {}},
+    ):
+        rows = check_artifact(summary, {**bound, "win-2": {**bound["win-2"], **overrides}})["hosts"]
+        assert rows[0]["winrm_tls_pinned"] is True
+        assert "winrm_tls_pinned" not in rows[1]
