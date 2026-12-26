@@ -45,6 +45,8 @@
                     if inventory_collect_data_unit_configuration_fact is defined else {})
           | combine({'samurai_application_requirements': inventory_collect_application_requirements_fact}
                     if inventory_collect_application_requirements_fact is defined else {})
+          | combine({'samurai_system_disk_data': inventory_collect_system_disk_data_fact}
+                    if inventory_collect_system_disk_data_fact is defined else {})
           | combine({'samurai_functional': inventory_collect_functional})
           | combine(
               {'samurai_manual_packages': inventory_collect_manual_packages}

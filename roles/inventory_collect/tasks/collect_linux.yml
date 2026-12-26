@@ -780,6 +780,38 @@
   when: not (inventory_collect_application_requirements.skipped | default(false) | bool)
   tags: [inventory_collect, collect]
 
+# O que o disco do sistema guarda fora dos pacotes, lido com a conta da coleta: pasta que ela não abre sai em `unread`.
+# Sai do servidor a contagem por pasta, e o nome dos arquivos só quando são poucos. O leitor da tabela de montagens, o
+# mesmo dos volumes dos bancos, vai no stdin.
+- name: "[inventory_collect] Measure what the system disk holds outside the packages (read-only, no elevation)"
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_facts.python.executable }}"
+      - "-c"
+      - "{{ lookup('file', role_path + '/files/collect_system_disk_data.py') }}"
+    stdin: "{{ {'mounts': lookup('file', role_path + '/files/collect_service_data_mounts.py')} | to_json }}"
+  register: inventory_collect_system_disk_data
+  become: false
+  changed_when: false
+  failed_when: false
+  # Prazo estourado falha sem passar por `failed_when` e encerraria a coleta.
+  ignore_errors: true
+  no_log: true
+  timeout: 45
+  when: (ansible_facts.distribution | default('')) == 'RedHat'
+  tags: [inventory_collect, collect]
+
+- name: "[inventory_collect] Record what the system disk holds, unavailable when it did not measure"
+  ansible.builtin.set_fact:
+    inventory_collect_system_disk_data_fact: >-
+      {{ (inventory_collect_system_disk_data.stdout | trim | from_json)
+         if ((inventory_collect_system_disk_data.rc | default(1)) == 0
+             and (inventory_collect_system_disk_data.stdout | default('') | trim) is match('^\{.*\}$'))
+         else {'schema_version': 'samurai.system_disk_data/v1', 'status': 'unavailable',
+               'reason': 'collector_failed'} }}
+  when: not (inventory_collect_system_disk_data.skipped | default(false) | bool)
+  tags: [inventory_collect, collect]
+
 # Falha de qualquer um dos dois relatórios vira `unavailable`: sem isso o REE leria ausência de LVM
 # onde a coleta simplesmente não conseguiu ver.
 - name: "[inventory_collect] Publish the LVM observation (unavailable when either report fails)"
