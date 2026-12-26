@@ -25,7 +25,7 @@
     or inventory_collect_service_facts.ansible_facts.services is not mapping
   tags: [inventory_collect, collect]
 
-- name: "[inventory_collect] Measure package owners of active enabled systemd unit files"
+- name: "[inventory_collect] Measure package owners of active systemd units and which are idle"
   ansible.builtin.command:
     argv:
       - "{{ ansible_facts.python.executable }}"

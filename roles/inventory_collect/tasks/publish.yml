@@ -36,7 +36,8 @@
               'samurai_package_status': inventory_collect_package_status | default('ready'),
               'samurai_package_reason': inventory_collect_package_reason | default('')
             })
-          | combine({'samurai_service_unit_owners': inventory_collect_service_unit_owners.stdout | from_json}
+          | combine({'samurai_service_unit_owners': (inventory_collect_service_unit_owners.stdout | from_json).owners,
+                     'samurai_idle_services': (inventory_collect_service_unit_owners.stdout | from_json).idle}
                     if inventory_collect_service_unit_owners.stdout is defined else {})
           | combine({'samurai_service_data_mounts': inventory_collect_service_data_mounts_fact}
                     if inventory_collect_service_data_mounts_fact is defined else {})
