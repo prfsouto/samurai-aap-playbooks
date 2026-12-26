@@ -3,7 +3,8 @@
 import re
 from collections.abc import Mapping
 
-_PIN = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+# A SHA-256 digest leaves two zero padding bits in the final base64 character.
+_PIN = re.compile(r"SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]")
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}")
 _FORBIDDEN = re.compile(
     r"ansible_(?:become.*|sudo.*|su_.*|ssh_.*|scp_.*|sftp_.*|user|password|pass|private_key_file|"

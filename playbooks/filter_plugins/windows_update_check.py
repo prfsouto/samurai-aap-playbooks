@@ -154,7 +154,7 @@ def check_artifact(summary, hostvars):
             pins = effective.get("target_winrm_fingerprints")
             pin = effective.get("ansible_samurai_winrm_fingerprint")
             if (isinstance(pins, Mapping) and isinstance(pin, str)
-                    and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", pin) and pins.get(name) == pin):
+                    and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]", pin) and pins.get(name) == pin):
                 row["winrm_tls_pinned"] = True
         hosts.append(row)
     complete = (hosts and summary["status"] == "completed" and not summary["hosts_without_summary"]

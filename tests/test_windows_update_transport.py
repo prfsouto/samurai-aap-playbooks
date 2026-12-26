@@ -75,6 +75,7 @@ def test_unbound_connection_defaults_are_unchanged(tmp_path, inputs):
     {"WIN_CONNECTION": "psrp"}, {"WIN_PORT": "5985"}, {"WIN_TRANSPORT": "kerberos"},
     {"WIN_CERT_VALIDATION": "ignore"}, {"target_winrm_fingerprints": None},
     {"target_winrm_fingerprints": {"win-1": PINS["win-1"]}},
+    {"target_winrm_fingerprints": {"win-1": PINS["win-1"], "win-2": "SHA256:" + "A" * 42 + "B"}},
     {"target_winrm_fingerprints": dict(PINS, rogue=PINS["win-1"])},
     {"target_winrm_fingerprints": {"win-1": "SHA256:bad", "win-2": PINS["win-2"]}},
     {"HOSTNAMES": "win-1 WIN-1 win-2"}, {"samurai_target_hosts": ["win-1"]},

@@ -254,7 +254,10 @@ def test_check_artifact_only_confirms_completed_reads_through_each_hosts_enrolle
     doc = check_artifact(summary, bound)
     assert [row["winrm_tls_pinned"] for row in doc["hosts"]] == [True, True]
     assert not any(pin in json.dumps(doc) for pin in pins.values())
+    malformed = "SHA256:" + "A" * 42 + "B"
     for overrides in (
+        {"target_winrm_fingerprints": {**pins, "win-2": malformed},
+         "ansible_samurai_winrm_fingerprint": malformed},
         {"wu_check_inventory": _inventory(reports["offline"])},
         {"wu_check_inventory": _inventory(reports["partial"])},
         {"wu_check_inventory": None},
