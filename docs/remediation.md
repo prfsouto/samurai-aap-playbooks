@@ -265,6 +265,37 @@ If Windows still requests a reboot after one restart, the run fails
 without a second automatic restart. An AAP cancellation may interrupt the
 play before any summary is written. Check the Controller job separately.
 
+### Windows Check evidence
+
+`Check` calls the Windows Update Agent [Search](https://learn.microsoft.com/en-us/windows/win32/api/wuapi/nf-wuapi-iupdatesearcher-search)
+once per host with `IsInstalled = 0` and the selected source. It reads metadata
+without accepting a license, downloading packages or installing updates.
+The original summary lists the offers matching `WU_CATEGORIES`, excluding
+hidden entries and `EXCLUDE_KB` matches against titles and KB numbers.
+
+The host's `summary.json` and the global AAP stat `samurai_windows_update_check`
+carry `windows_update_inventory`. The global stat uses
+`samurai.windows_update_check/v1`, `action=Check`, `status`, `hosts` and
+`hosts_without_summary`. Each host entry contains its existing target name and
+the inventory. Use the authenticated AAP job and target to bind that result.
+
+- `samurai.windows_update_inventory/v1` records the Windows product, installation
+  type, architecture, build, UBR, full version, reboot flag and source selection.
+  `service_id` remains null because WUA only uses it for a custom service.
+- Each offer includes its update GUID and revision, title, numeric KB strings,
+  product, category and classification GUIDs, and driver, optional, beta,
+  hidden and selection flags. `preview_title_hint` is only a title hint.
+  `selected` does not authorize an installation.
+- Only a completed job with a complete inventory and a matching count can prove
+  what this source offered. Zero offers cannot establish that Microsoft has no fix.
+  For `incomplete`, `unavailable` or `cancelled`, use the reason and optional
+  hexadecimal HRESULT. No raw error text or service URLs enter this stat.
+- The job budget is 256 KiB, divided among hosts with 512 bytes reserved per
+  entry, and at most 512 offers per host. Oversize inventories are incomplete.
+  Split large batches before retrying. A missing artifact is inconclusive.
+
+### Windows inputs
+
 The normal remediation call only needs `HOSTNAMES` + `ACTION`. Everything else
 (`ALLOW_REBOOT`, `WU_CATEGORIES`, `EXCLUDE_KB`, `WU_SERVER_SELECTION`,
 `BECOME_SYSTEM`, `LOG_LEVEL`, connection overrides, …) is optional with a working
