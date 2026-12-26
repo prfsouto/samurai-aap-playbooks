@@ -16,8 +16,9 @@
 #
 # Inputs (extra_vars from the control plane):
 #   target_host                IP/hostname of the existing host to collect (required)
-#   target_connection_type     transport to the host: `ssh` (default) or `winrm`
+#   target_connection_type     `ssh` (default), `winrm` (legacy) or `samurai_winrm` (enrolled certificate)
 #   target_winrm_cert_validation  WinRM TLS policy, only sent on a WinRM launch
+#   target_winrm_fingerprint  enrolled SHA-256 certificate fingerprint for a versioned Windows login
 #   target_port                connection port of that host (optional, defaults to
 #                              22 — the engine always sends it; the default only
 #                              covers a manual/legacy launch)
@@ -71,24 +72,18 @@
         # só fala WSMan e morria em timeout. default('ssh') preserva byte a byte
         # todo chamador anterior.
         ansible_connection: "{{ target_connection_type | default('ssh') }}"
+        ansible_samurai_winrm_fingerprint: "{{ target_winrm_fingerprint | default(omit) }}"
         # NTLM é a autenticação de conta LOCAL do Windows por WinRM (kerberos
         # exige domínio). Só viaja quando o transporte é WinRM — no SSH o
         # `omit` mantém a task idêntica à de antes.
         ansible_winrm_transport: >-
-          {{ 'ntlm' if (target_connection_type | default('ssh')) == 'winrm'
+          {{ 'ntlm' if (target_connection_type | default('ssh')) in ['winrm', 'samurai_winrm']
              else omit }}
-        # A política TLS do WinRM, que viaja COM o transporte dono dela. Um
-        # Windows Server brownfield publica o WinRM HTTPS com o certificado
-        # self-signed que ele mesmo gera, então a validação de cadeia falha por
-        # construção (medido no STG no Managed Server 22: a 5986 respondeu na
-        # hora e o handshake morreu em CERTIFICATE_VERIFY_FAILED). O canal segue
-        # cifrado e o NTLM segue autenticando; o que se dispensa é confiar numa
-        # CA que nenhuma máquina cliente registrou. No SSH o `omit` mantém a
-        # task idêntica — nada de afrouxar TLS global no `ansible.cfg`.
+        # A guarda exige validate quando o REE envia a impressão do certificado.
         ansible_winrm_server_cert_validation: >-
-          {{ target_winrm_cert_validation | default('ignore')
-             if (target_connection_type | default('ssh')) == 'winrm'
-             else omit }}
+          {{ 'validate' if (target_connection_type | default('ssh')) == 'samurai_winrm'
+             else (target_winrm_cert_validation | default('ignore'))
+             if (target_connection_type | default('ssh')) == 'winrm' else omit }}
         # A porta da conexão, resolvida junto com o transporte (#1671): a do
         # host credential no SSH, 5986 no WinRM. Ela NÃO pode viajar na Machine
         # credential — `port` não é input dela — então o host em memória é o
@@ -169,7 +164,7 @@
         timeout: "{{ inventory_collect_connection_timeout | default(600) | int }}"
         sleep: 10
       delegate_to: localhost
-      when: (target_connection_type | default('ssh')) == 'winrm'
+      when: (target_connection_type | default('ssh')) in ['winrm', 'samurai_winrm']
       tags: [inventory_collect]
 
     - name: "[inventory_collect] Prove authenticated execution before collecting"

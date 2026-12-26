@@ -204,7 +204,10 @@
         {{ (ansible_connection | default('')) == 'ssh' and
            ((inventory_collect_windows_security | default({})).rc | default(1)) == 0 }}
       winrm_ok: >-
-        {{ (ansible_connection | default('')) == 'winrm' and
+        {{ (ansible_connection | default('')) in ['winrm', 'samurai_winrm'] and
+           ((inventory_collect_windows_security | default({})).rc | default(1)) == 0 }}
+      winrm_tls_pinned: >-
+        {{ (ansible_connection | default('')) == 'samurai_winrm' and
            ((inventory_collect_windows_security | default({})).rc | default(1)) == 0 }}
       # cloud-init não existe na plataforma: evidência indisponível declarada,
       # nunca um falso "ok" (o playbook de validação só cobra as capabilities
