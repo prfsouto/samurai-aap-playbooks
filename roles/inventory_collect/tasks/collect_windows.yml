@@ -100,10 +100,17 @@
   when: (inventory_collect_win_packages.rc | default(1)) != 0
   tags: [inventory_collect, collect]
 
-- name: "[inventory_collect] Observe installed Windows Features (workload roots, read-only)"
+- name: "[inventory_collect] Observe the Windows feature catalog and the installed subset (read-only)"
   ansible.windows.win_shell: |
-    Get-WindowsFeature | Where-Object Installed |
-      Select-Object -ExpandProperty Name | Sort-Object
+    $ErrorActionPreference = 'Stop'
+    $features = @(Get-WindowsFeature -ErrorAction Stop)
+    if (!$features.Count -or @($features | Where-Object { !$_.Name -or $null -eq $_.Installed }).Count) {
+      throw 'Windows feature inventory unavailable'
+    }
+    [pscustomobject]@{
+      names = @($features | ForEach-Object { $_.Name } | Sort-Object -Unique)
+      installed = @($features | Where-Object Installed | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    } | ConvertTo-Json -Compress
   register: inventory_collect_win_features
   changed_when: false
   failed_when: false
@@ -111,12 +118,11 @@
 
 - name: "[inventory_collect] Normalize successful Windows workload evidence"
   ansible.builtin.set_fact:
-    inventory_collect_manual_packages: >-
-      {{ inventory_collect_win_features.stdout_lines
-         | default([])
-         | map('trim')
-         | reject('equalto', '')
-         | list | unique | sort }}
+    ansible_facts: >-
+      {{ ansible_facts | combine({'samurai_windows_feature_catalog': {
+          'status': 'observed', 'names': _iic_windows_features.names
+      }}) }}
+    inventory_collect_manual_packages: "{{ _iic_windows_features.installed }}"
     inventory_collect_manual_packages_status: ready
     inventory_collect_manual_packages_reason: ""
     # O que esta maquina SERVE e o que esta INSTALADO nela sao dois universos
@@ -124,6 +130,8 @@
     # release, e os programas vem do registro de Uninstall. Declarar o universo
     # aqui e' o que impede o ETL de exigir que um esteja contido no outro.
     inventory_collect_manual_packages_kind: platform-feature-catalog
+  vars:
+    _iic_windows_features: "{{ inventory_collect_win_features.stdout | from_json }}"
   when:
     - inventory_collect_win_features is defined
     - (inventory_collect_win_features.rc | default(1)) == 0
@@ -131,6 +139,10 @@
 
 - name: "[inventory_collect] Record failed Windows workload observation"
   ansible.builtin.set_fact:
+    ansible_facts: >-
+      {{ ansible_facts | combine({'samurai_windows_feature_catalog': {
+          'status': 'unavailable', 'names': []
+      }}) }}
     inventory_collect_manual_packages_status: unavailable
     inventory_collect_manual_packages_reason: manual_package_observation_failed
   when:
@@ -138,24 +150,23 @@
     - (inventory_collect_win_features.rc | default(1)) != 0
   tags: [inventory_collect, collect]
 
-- name: "[inventory_collect] Observe automatic services health (read-only)"
+- name: "[inventory_collect] Observe Windows service states and automatic service failures (read-only)"
   # Degradação é serviço automático que FALHOU (``ExitCode`` não-zero), não
   # serviço automático parado — parar é o desenho de boa parte deles.
   # Consulta que quebrou sai com rc!=0 pra virar ``not_observed`` — engolir o
   # erro publicaria 'running' como leitura boa.
   ansible.windows.win_shell: |
-    try {
-      $failed = @(
-        Get-CimInstance Win32_Service -ErrorAction Stop |
-          Where-Object {
-            $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' -and
-            $_.ExitCode -ne 0
-          } | Select-Object -ExpandProperty Name | Sort-Object
-      )
-    } catch {
-      exit 1
+    $ErrorActionPreference = 'Stop'
+    $services = @(Get-CimInstance Win32_Service -Property Name,State,StartMode,ExitCode -ErrorAction Stop)
+    if (!$services.Count -or @($services | Where-Object { !$_.Name -or !$_.State -or !$_.StartMode }).Count) {
+      throw 'Windows service inventory unavailable'
     }
-    if ($failed.Count -gt 0) { $failed -join ',' } else { 'running' }
+    [pscustomobject]@{
+      services = @($services | Sort-Object Name | Select-Object Name,State,StartMode)
+      failed = @($services | Where-Object {
+        $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' -and $_.ExitCode -ne 0
+      } | Select-Object -ExpandProperty Name | Sort-Object)
+    } | ConvertTo-Json -Depth 3 -Compress
   register: inventory_collect_win_services
   changed_when: false
   failed_when: false
@@ -169,7 +180,20 @@
   tags: [inventory_collect, collect, functional]
 
 - name: "[inventory_collect] Record functional observations (Windows)"
+  vars:
+    _iic_services: >-
+      {{ inventory_collect_win_services.stdout | from_json
+         if (inventory_collect_win_services.rc | default(1)) == 0
+         else {'services': [], 'failed': []} }}
+    _iic_observed: "{{ (_iic_services.services | length) > 0 }}"
   ansible.builtin.set_fact:
+    ansible_facts: >-
+      {{ ansible_facts | combine({
+        'services': _iic_services.services,
+        'service_mgr': 'scm',
+        'services_collected': _iic_observed,
+        'service_inventory_status': 'observed' if _iic_observed else 'unavailable'
+      }) }}
     inventory_collect_functional:
       windows_iis_observation: >-
         {{ inventory_collect_windows_iis_function.stdout | from_json
@@ -185,17 +209,9 @@
       # A evidência LITERAL (quais serviços automáticos falharam) e a
       # CLASSIFICAÇÃO em vocabulário de domínio — o mesmo par do braço Linux.
       systemd_state: >-
-        {{ ((inventory_collect_win_services.stdout | default('') | trim) or 'unknown')
-           if (inventory_collect_win_services.rc | default(1)) == 0
-           else 'not_observed' }}
+        {{ ((_iic_services.failed | join(',')) or 'running') if _iic_observed else 'not_observed' }}
       systemd_health: >-
-        {{ ('healthy'
-            if (inventory_collect_win_services.stdout | default('') | trim) == 'running'
-            else 'degraded')
-           if (inventory_collect_win_services.rc | default(1)) == 0
-           else 'not_observed' }}
+        {{ ('degraded' if _iic_services.failed else 'healthy') if _iic_observed else 'not_observed' }}
       systemd_no_degraded: >-
-        {{ (inventory_collect_win_services.stdout | default('') | trim) == 'running'
-           if (inventory_collect_win_services.rc | default(1)) == 0
-           else false }}
+        {{ _iic_observed and not _iic_services.failed }}
   tags: [inventory_collect, collect, functional]
