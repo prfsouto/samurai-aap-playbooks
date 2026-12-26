@@ -1,22 +1,32 @@
 ---
 - name: "[validation] Verify Windows Server health without mounting the data disks"
   ansible.windows.win_powershell:
+    depth: 4
     script: |
       [CmdletBinding()]
       param([int]$MinimumFreePercent, [string[]]$RequiredServices)
       $ErrorActionPreference = 'Stop'
+      $Ansible.Changed = $false
       $os = Get-CimInstance Win32_OperatingSystem
       if ([int]$os.ProductType -ne 3 -or [int]$os.BuildNumber -lt 20348) {
         throw 'Candidate is not an approved Windows Server generation.'
       }
-      $root = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
-      if ($null -eq $root -or [long]$root.Size -le 0) {
+      $drive = [string]$os.SystemDrive
+      if ($drive -cnotmatch '\A[A-Za-z]:\z') {
+        throw 'Windows candidate system drive is unavailable.'
+      }
+      $root = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
+      if (@($root).Count -ne 1 -or $root.DeviceID -ne $drive -or
+          [long]$root.Size -le 0 -or $null -eq $root.FreeSpace -or
+          [long]$root.FreeSpace -lt 0 -or [long]$root.FreeSpace -gt [long]$root.Size) {
         throw 'Windows candidate root capacity is unavailable.'
       }
       $free = [math]::Floor(100 * [long]$root.FreeSpace / [long]$root.Size)
-      if ($free -lt $MinimumFreePercent) { throw 'Windows candidate root has insufficient free capacity.' }
+      if ($free -lt $MinimumFreePercent) {
+        throw "Windows candidate system drive $drive has insufficient free capacity ($free% free, minimum $MinimumFreePercent%)."
+      }
       $checks = @(@{ name = 'server_os'; status = 'passed'; build = [string]$os.BuildNumber },
-                  @{ name = 'root_free_pct'; status = 'passed'; value = $free })
+                  @{ name = 'root_free_pct'; status = 'passed'; drive = $drive; value = $free })
       foreach ($serviceName in $RequiredServices) {
         $service = Get-Service -Name $serviceName -ErrorAction Stop
         if ($service.Status -ne 'Running') { throw "Required Windows service $serviceName is not running." }

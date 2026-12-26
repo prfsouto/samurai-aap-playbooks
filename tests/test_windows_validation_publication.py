@@ -1,5 +1,6 @@
 """Exercise the Windows validation facts consumed by the scoped publication."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +10,60 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ANSIBLE = ROOT / "ansible" if (ROOT / "ansible").is_dir() else ROOT
+PWSH = shutil.which("pwsh")
+
+
+@pytest.mark.skipif(not PWSH, reason="PowerShell is required to run the Windows health check")
+@pytest.mark.parametrize("system_drive,other_free,system_free,expected", [
+    ("D:", 88, 3, "insufficient free capacity"),
+    ("Z:", 3, 88, 88),
+    ("C:", 3, 20, 20),
+    ("", 88, 88, "system drive"),
+    ("ZZ:", 88, 88, "system drive"),
+    ("Q:", 88, None, "capacity is unavailable"),
+    ("A:", 88, 101, "capacity is unavailable"),
+])
+def test_windows_health_measures_the_os_drive(system_drive, other_free, system_free, expected, monkeypatch):
+    tasks = yaml.safe_load((ANSIBLE / "roles/validation/tasks/windows.yml").read_text())
+    health_task = tasks[0]["ansible.windows.win_powershell"]
+    script = health_task["script"]
+    monkeypatch.setenv("SYSTEM_DISK_CASE", json.dumps({
+        "drive": system_drive, "other": other_free, "free": system_free,
+    }))
+    harness = r"""
+$ErrorActionPreference = 'Stop'
+$case = $env:SYSTEM_DISK_CASE | ConvertFrom-Json
+$Ansible = @{}
+function Get-CimInstance($ClassName, $Filter) {
+    if ($ClassName -eq 'Win32_OperatingSystem') {
+        return [pscustomobject]@{ProductType=3; BuildNumber='20348'; SystemDrive=$case.drive}
+    }
+    if ($ClassName -ne 'Win32_LogicalDisk') { throw 'Unplanned CIM query' }
+    if ($Filter -eq "DeviceID='$($case.drive)'") {
+        return [pscustomobject]@{DeviceID=$case.drive; FreeSpace=$case.free; Size=100}
+    }
+    if ($Filter -eq "DeviceID='C:'") {
+        return [pscustomobject]@{DeviceID='C:'; FreeSpace=$case.other; Size=100}
+    }
+    throw 'Unknown disk'
+}
+& {
+""" + script + """
+} -MinimumFreePercent 20 -RequiredServices @()
+if ($Ansible.Changed -ne $false) { throw 'Health check reported a mutation' }
+$Ansible.Result | ConvertTo-Json -Depth """ + str(health_task["depth"]) + """
+"""
+    result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", harness],
+                            capture_output=True, text=True, timeout=30)
+    if isinstance(expected, str):
+        assert result.returncode != 0
+        assert expected in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    health = json.loads(result.stdout)
+    assert health["validation_passed"] is True
+    check = next(row for row in health["checks"] if row["name"] == "root_free_pct")
+    assert (check["drive"], check["value"]) == (system_drive, expected)
 
 
 @pytest.mark.parametrize("verdict,checks_count,disks_count,allowed", [
