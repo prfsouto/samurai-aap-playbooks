@@ -1,4 +1,4 @@
-"""Read package ownership for the actual loaded unit files of active services."""
+"""Read package ownership of active services and which of them hold no customer function."""
 import json
 import os
 import re
@@ -41,8 +41,26 @@ def collect(services, manager, read=read_command):
     return owners
 
 
+def idle(services, proc="/proc"):
+    """sssd só com contas locais: até o RHEL 8.7 ele roda sem configuração; depois, a unidade nem inicia."""
+    if services.get("sssd.service", {}).get("state") != "running":
+        return {}
+    domains = set()
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return {}  # processo ilegível pode ser o de um domínio: não dá para dizer que está ocioso
+        if argv[0].endswith(b"/sssd_be"):
+            domains.add(argv[argv.index(b"--domain") + 1] if b"--domain" in argv[:-1] else b"")
+    return {"sssd.service": "no_domain_configured"} if domains == {b"implicit_files"} else {}
+
+
 if __name__ == "__main__":
     manager = sys.argv[1]
     services = json.load(sys.stdin)
-    result = collect(services, manager) if manager in {"rpm", "dpkg"} and shutil.which("systemctl") else {}
-    print(json.dumps(result, sort_keys=True))
+    owners = collect(services, manager) if manager in {"rpm", "dpkg"} and shutil.which("systemctl") else {}
+    print(json.dumps({"owners": owners, "idle": idle(services)}, sort_keys=True))
