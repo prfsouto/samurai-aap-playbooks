@@ -1,47 +1,53 @@
 ---
-# Interpretador de controle da candidata RHEL 8 (D43). A Golden RHEL 8.10 não tem python3.12, e o
-# Ansible 2.21 precisa dele no alvo para rodar módulos. Instala e remove só por `raw`, que não
-# depende de Python. Os comandos são os de shared/rhel8_controller_interpreter.py
-# (CONTROLLER_INSTALL_COMMANDS); tests/test_campaign_candidate_controller_python.py mantém os dois iguais.
+# Interpretador de controle da candidata (D43): o python3.12 entra só quando a imagem não oferece um Python que o
+# Ansible aceite, como a Golden RHEL 8.10, que traz o 3.6. Instala e remove só por `raw`, que não
+# depende de Python. A instalação e a conferência são as de shared/rhel8_controller_interpreter.py
+# (CONTROLLER_INSTALL_COMMANDS); tests/test_campaign_candidate_controller_python.py mantém as duas iguais.
 #
 # Entrada: samurai_controller_mode = install | remove, e replacement.hostname.
-# Só entra no RHEL 8 (release 8.x). Windows e RHEL 9 não recebem nenhuma tarefa de instalação.
+# Windows e candidata que já traz um Python aceito não recebem nenhuma tarefa de instalação.
 
-- name: "Read the candidate release without Python"
-  ansible.builtin.raw: "cat /etc/redhat-release 2>/dev/null || true"
-  delegate_to: "{{ replacement.hostname }}"
-  register: samurai_candidate_release
-  changed_when: false
+- name: "Look for a Python this Ansible accepts on the candidate"
+  ansible.builtin.include_tasks: accepted_python.yml
   when:
     - samurai_controller_mode == 'install'
     - not (samurai_candidate_windows | bool)
-
-- name: "Select the controller interpreter only for RHEL 8 candidates"
-  ansible.builtin.set_fact:
-    samurai_candidate_rhel8: "{{ (samurai_candidate_release.stdout | default('')) | regex_search('^Red Hat Enterprise Linux (.* )?release 8[.]') is not none }}"
-  when:
-    - samurai_controller_mode == 'install'
-    - not (samurai_candidate_windows | bool)
+    - samurai_python_found is not defined
 
 - name: "Record that this run may leave the controller interpreter on the candidate"
   ansible.builtin.set_fact:
     samurai_controller_installed: true
   when:
     - samurai_controller_mode == 'install'
-    - samurai_candidate_rhel8 | default(false) | bool
+    - not (samurai_python_found | default(true) | bool)
 
-- name: "Install the controller interpreter on the RHEL 8 candidate"
+# Job interrompido não chega à remoção, e o seguinte usa as listas dele: regravadas, o python3.12 que sobrou passaria por
+# pacote do servidor. become: em /var/tmp, o usuário da campanha não troca nem apaga lista que a consistência gravou como root.
+- name: "Install the controller interpreter on the candidate"
   ansible.builtin.raw: |
     export LC_ALL=C
-    rpm -qa --qf '%{NAME}\n' | sort -u > /var/tmp/samurai-controller-before.txt || exit 1
+    record() { [ -s "$1" ] || { rpm -qa --qf '%{NAME}\n' > "$1.new" && sort -u -o "$1.new" "$1.new" && mv -f "$1.new" "$1"; }; }
+    record /var/tmp/samurai-controller-before.txt || exit 1
     sudo dnf -y --setopt=install_weak_deps=False install python3.12 || exit 1
-    rpm -qa --qf '%{NAME}\n' | sort -u > /var/tmp/samurai-controller-installed.txt || exit 1
+    record /var/tmp/samurai-controller-installed.txt || exit 1
     rpm -q python3.12 > /dev/null || exit 1
+  become: true
   delegate_to: "{{ replacement.hostname }}"
   register: samurai_controller_install
+  failed_when: false
   when:
     - samurai_controller_mode == 'install'
-    - samurai_candidate_rhel8 | default(false) | bool
+    - not (samurai_python_found | default(true) | bool)
+
+- name: "Stop when the candidate has no Python for this Ansible and none could be installed"
+  ansible.builtin.assert:
+    that:
+      - samurai_controller_install.rc | default(1) == 0
+    fail_msg: "Candidate has no supported Python: {{ samurai_python_missing }}. Installing python3.12 from its repositories failed: {{ (samurai_controller_install.stdout | default('') | trim).splitlines()[-2:] | join(' ') }}"
+    quiet: true
+  when:
+    - samurai_controller_mode == 'install'
+    - not (samurai_python_found | default(true) | bool)
 
 - name: "Point the candidate module runs at the controller interpreter"
   ansible.builtin.add_host:
@@ -49,7 +55,7 @@
     ansible_python_interpreter: /usr/bin/python3.12
   when:
     - samurai_controller_mode == 'install'
-    - samurai_candidate_rhel8 | default(false) | bool
+    - not (samurai_python_found | default(true) | bool)
 
 # Remove só o resíduo que a instalação do python3.12 acrescentou (installed - before). Pacotes que
 # outras etapas instalaram depois da captura (ex.: telegraf do bootstrap) não entram na lista.
@@ -74,10 +80,11 @@
     sudo dnf -y clean all || exit 1
     sudo rm -rf /var/cache/dnf
     rpm -qa --qf '%{NAME}\n' | sort -u > "${S}now.txt"
-    if grep -q '^python3\.12' "${S}now.txt"; then echo 'controle: python3.12 ainda instalado'; exit 1; fi
+    if comm -13 "${S}before.txt" "${S}now.txt" | grep -q '^python3\.12'; then echo 'controle: python3.12 ainda instalado'; exit 1; fi
     if [ -n "$(comm -12 "${S}remove.txt" "${S}now.txt")" ]; then echo "controle: residuo ainda instalado: $(comm -12 "${S}remove.txt" "${S}now.txt" | tr '\n' ' ')"; exit 1; fi
     if [ -n "$(comm -23 "${S}before.txt" "${S}now.txt")" ]; then echo "controle: pacote do estado anterior ausente: $(comm -23 "${S}before.txt" "${S}now.txt" | tr '\n' ' ')"; exit 1; fi
     rm -f "${S}before.txt" "${S}installed.txt" "${S}now.txt" "${S}remove.txt" "${S}dependents.txt" "${S}dependents-sorted.txt" "${S}dep-one.txt"
+  become: true
   delegate_to: "{{ replacement.hostname }}"
   register: samurai_controller_remove
   ignore_errors: true
