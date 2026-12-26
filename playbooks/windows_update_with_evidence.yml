@@ -628,7 +628,7 @@
             wu_check_inventory: >-
               {{ wu_check_query | samurai_wu_check_inventory(
                  ansible_hostname, ansible_distribution_version, wu_server_selection,
-                 groups['samurai_win_update_targets'] | length) }}
+                 groups['samurai_win_update_targets'] | length, wu_reject_list) }}
           when: wu_action == 'Check'
           no_log: true
 

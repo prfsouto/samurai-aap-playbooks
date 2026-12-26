@@ -1,5 +1,6 @@
 """Read-only WUA fixtures. No network, Windows host, or update installer."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1] / "playbooks"
 sys.path.insert(0, str(ROOT / "filter_plugins"))
-from windows_update_check import check_artifact, check_inventory, search_receipt  # noqa: E402
+from windows_update_check import PARITY_SHA256, check_artifact, check_inventory, search_receipt  # noqa: E402
 
 SCRIPT = ROOT / "files/windows_update_check.ps1"
 PLAYBOOK = ROOT / "windows_update_with_evidence.yml"
@@ -77,8 +78,58 @@ def reports():
     return json.loads(result.stdout)
 
 
-def _inventory(result, count=1):
-    return check_inventory({"result": result}, "WIN-LAB", "10.0.14393.0", "managed_server", count)
+@pytest.mark.skipif(not PWSH, reason="PowerShell is required for WUA fixtures")
+def test_check_exclusions_match_the_installed_win_updates(reports):
+    from ansible.plugins.loader import init_plugin_loader, module_loader
+
+    init_plugin_loader()
+    module = Path(module_loader.find_plugin("ansible.windows.win_updates", mod_type=".ps1"))
+    content = module.read_bytes()
+    if hashlib.sha256(content).hexdigest() != PARITY_SHA256:
+        assert _inventory(reports["success"], excludes=["^Update 1$"])["reason"] == "exclusion_semantics_unverified"
+        return
+    lines = content.decode().splitlines()
+    # Only the collection's two pure helpers and its match expression. No WUA call.
+    script = SAMPLE.split("$reports =")[0] + "\n".join(lines[1561:1679]) + r"""
+$global:mode = 'success'
+$searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+$searcher.ServerSelection = 1
+$searcher.Online = $true
+$updateInfo = Format-UpdateInfo -Update ($searcher.Search('IsInstalled = 0').Updates[0])
+""" + lines[1825] + r"""
+$outcomes = @(foreach ($pattern in @('^Update 1$', '^KB1234561$', 'KB1234561', '^Update 1KB1234561$')) {
+    $Ansible = @{}
+    & $env:CHECK_SCRIPT -ServerSelection managed_server -Categories SecurityUpdates -ExcludeKB $pattern
+    @{
+        pattern = $pattern
+        module = !(Test-InList -InputObject $matchList -Match @($pattern))
+        check = $Ansible.Result.updates[0].selected
+    }
+})
+$outcomes | ConvertTo-Json -Compress
+"""
+    result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+                            env=dict(os.environ, CHECK_SCRIPT=str(SCRIPT)), capture_output=True,
+                            text=True, timeout=40)
+    assert result.returncode == 0, result.stderr
+    observations = json.loads(result.stdout)
+    assert [row["module"] for row in observations] == [True, True, False, False]
+    assert all(row["module"] == row["check"] for row in observations), observations
+
+
+def _inventory(result, count=1, excludes=()):
+    return check_inventory({"result": result}, "WIN-LAB", "10.0.14393.0", "managed_server", count, excludes)
+
+
+def test_unknown_module_cannot_certify_exclusions(monkeypatch, tmp_path, reports):
+    plugin = tmp_path / "win_updates.ps1"
+    plugin.write_text("different rules")
+    monkeypatch.setattr("windows_update_check.module_loader.find_plugin", lambda *args, **kwargs: str(plugin))
+    inventory = _inventory(reports["success"], excludes=["^Update 1$"])
+    assert inventory["status"] == "incomplete" and inventory["updates"] is None
+    assert inventory["reason"] == "exclusion_semantics_unverified"
+    assert _inventory(reports["success"])["status"] == "complete"
+    assert _inventory(reports["empty"], excludes=["^Update 1$"])["status"] == "complete"
 
 
 def test_one_native_search_preserves_full_identity_and_previous_selection(reports):
@@ -141,6 +192,7 @@ def test_controller_publishes_one_bound_artifact_with_sanitized_host_results(tmp
     update["tasks"] = [block]
     update["vars"].update(ansible_hostname="win-lab", ansible_distribution_version="10.0.14393.0",
                           execution_started_at="fixture", WU_SERVER_SELECTION="managed_server",
+                          EXCLUDE_KB="KB1234562,Preview",
                           wu_check_query={"result": reports[mode], "msg": "private details"})
     publish = next(task for task in aggregate["tasks"]
                    if "samurai_windows_update_check" in task.get("ansible.builtin.set_stats", {}).get("data", {}))
@@ -160,10 +212,10 @@ def test_controller_publishes_one_bound_artifact_with_sanitized_host_results(tmp
     assert result.returncode == 0, result.stdout[-1250:] + result.stderr[-850:]
     stats = json.loads(output.read_text())
     assert not stats["per_host"] and not stats["aggregate"]
-    inventory = _inventory(reports[mode])
+    inventory = _inventory(reports[mode], excludes=["KB1234562", "Preview"])
     assert stats["data"]["samurai_windows_update_check"] == {
         "schema": "samurai.windows_update_check/v1", "action": "Check",
-        "status": "completed" if mode in ("success", "empty") else "failed",
+        "status": "completed" if inventory["status"] == "complete" else "failed",
         "hosts": [{"host": "lab-target", "windows_update_inventory": inventory}], "hosts_without_summary": [],
     }
     assert "private details" not in output.read_text()

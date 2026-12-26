@@ -272,6 +272,14 @@ once per host with `IsInstalled = 0` and the selected source. It reads metadata
 without accepting a license, downloading packages or installing updates.
 The original summary lists the offers matching `WU_CATEGORIES`, excluding
 hidden entries and `EXCLUDE_KB` matches against titles and KB numbers.
+For exclusion patterns, `win_updates` in ansible.windows 3.8.0 and 3.9.2
+concatenates the title and KBs before matching. Anchors therefore apply
+to the combined text. When exclusions apply to a nonempty result, Check
+verifies the resolved module against the source tested for parity.
+An unknown implementation yields `incomplete` with
+`exclusion_semantics_unverified`. Verify its filtering semantics before
+admitting a new digest. Empty searches and runs without exclusions do not
+depend on this check.
 
 The host's `summary.json` and the global AAP stat `samurai_windows_update_check`
 carry `windows_update_inventory`. The global stat uses

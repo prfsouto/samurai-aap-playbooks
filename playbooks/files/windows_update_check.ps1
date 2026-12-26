@@ -61,9 +61,10 @@ try {
         $updateCategories = @($update.Categories)
         $kb = @($update.KBArticleIDs)
         $match = !$wanted.Count -or $wanted -contains '*' -or @($updateCategories | Where-Object { $_.Name -in $wanted }).Count -gt 0
-        $filterValues = @($update.Title) + @($kb | ForEach-Object { "KB$_" })
+        # win_updates adds its KB array to a string before Test-InList applies anchored patterns.
+        $filterValue = $update.Title + @($kb | ForEach-Object { "KB$_" })
         foreach ($pattern in $ExcludeKB) {
-            if ($filterValues -imatch $pattern) { $match = $false; break }
+            if ($filterValue -imatch $pattern) { $match = $false; break }
         }
         @{
             update_id = $update.Identity.UpdateID

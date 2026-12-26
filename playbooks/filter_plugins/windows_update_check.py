@@ -1,14 +1,27 @@
 """Allow only bounded, host-bound Windows Update observations in AAP artifacts."""
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
+from pathlib import Path
 from uuid import UUID
 
-from ansible.errors import AnsibleFilterError
+from ansible.errors import AnsibleError, AnsibleFilterError
+from ansible.plugins.loader import module_loader
 
 MAX_BYTES = 256 * 1024
 SCHEMA = "samurai.windows_update_inventory/v1"
+# The same win_updates.ps1 ships in ansible.windows 3.8.0 and 3.9.2.
+PARITY_SHA256 = "52e667393ccce8c322e271186470eb1e45059225367c397e9fda10c3ab019591"
+
+
+def _exclusions_verified():
+    try:
+        path = module_loader.find_plugin("ansible.windows.win_updates", mod_type=".ps1")
+        return bool(path) and hashlib.sha256(Path(path).read_bytes()).hexdigest() == PARITY_SHA256
+    except (AnsibleError, OSError, ImportError):
+        return False
 
 
 def _size(value):
@@ -73,7 +86,7 @@ def _missing(source, reason, status="incomplete", hresult=None):
                 reboot_required=None, update_count=None, updates=None)
 
 
-def check_inventory(task, computer, version, source, host_count):
+def check_inventory(task, computer, version, source, host_count, exclude_kb=()):
     if task.get("unreachable") or task.get("failed"):
         return _missing(source, "host_unreachable" if task.get("unreachable") else "query_failed", "unavailable")
     data = task.get("result")
@@ -101,6 +114,8 @@ def check_inventory(task, computer, version, source, host_count):
             return _missing(source, "incomplete_response")
         if data["update_count"] > 512:
             return _missing(source, "payload_too_large")
+        if exclude_kb and data["updates"] and not _exclusions_verified():
+            return _missing(source, "exclusion_semantics_unverified")
         updates = [_offer(row) for row in data["updates"]]
         if len({row["update_id"] for row in updates}) != len(updates):
             return _missing(source, "duplicate_update")
