@@ -59,7 +59,7 @@
 #                very large job logs — use for deep troubleshooting.
 #
 # Requirements:
-#   - Collection ansible.windows (see requirements.yml).
+#   - Collection ansible.windows (copied in collections/).
 #   - AAP Machine credential for a member of the local Administrators group.
 #   - WinRM (5985/5986) or PSRP reachable from the execution node.
 #   - Windows Update service (wuauserv) not disabled on the target.
