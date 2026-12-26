@@ -258,7 +258,10 @@ Each host summary records `update_phases.search_before`, `install` and
 or incomplete Windows Update operation fails the host. A missing count is
 `null` when the operation cannot be measured. Confirmed installs remain in
 the summary even when the final search fails. Reconcile these hosts before
-retrying. If Windows still requests a reboot after one restart, the run fails
+retrying. Each update offered initially needs its own installation receipt.
+After a confirmed reboot the same update ID still offered makes the result
+incomplete. A different ID can be newly applicable, even with the same title.
+If Windows still requests a reboot after one restart, the run fails
 without a second automatic restart. An AAP cancellation may interrupt the
 play before any summary is written. Check the Controller job separately.
 

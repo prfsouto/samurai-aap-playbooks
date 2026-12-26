@@ -13,9 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PLAYBOOK = ROOT / "playbooks/windows_update_with_evidence.yml"
 EMPTY = {"updates": {}, "found_update_count": 0, "failed_update_count": 0,
          "installed_update_count": 0, "reboot_required": False}
-ITEM = {"title": "Cumulative Update", "installed": True}
+ITEM = {"id": "u", "title": "Cumulative Update", "installed": True}
 INSTALLED = dict(EMPTY, updates={"u": ITEM}, found_update_count=1, installed_update_count=1)
 OFFER = dict(EMPTY, updates=[dict(ITEM, installed=False)], found_update_count=1)
+OTHER = dict(ITEM, id="v", installed=False)
+SECOND_OFFER = dict(EMPTY, updates={"v": OTHER}, found_update_count=1)
+TWO_OFFERS = dict(EMPTY, updates={"u": dict(ITEM, installed=False), "v": OTHER}, found_update_count=2)
+PARTIAL = dict(INSTALLED, updates={"u": ITEM, "v": OTHER}, found_update_count=2, reboot_required=True)
 ERROR = dict(EMPTY, failed=True, msg="Windows Update service unavailable")
 
 
@@ -61,6 +65,13 @@ def run(tmp_path_factory):
         "bad_count": {"wu_install": dict(INSTALLED, installed_update_count=0)},
         "cancelled": {"wu_install": dict(ERROR, msg="Operation was cancelled (WU_E_CALL_CANCELLED 0x8024000B)")},
         "pending": {"wu_install": dict(INSTALLED, reboot_required=True)},
+        "no_progress": {"wu_install": dict(OFFER, reboot_required=True), "wu_search_after": OFFER},
+        "reboot_partial": {"wu_search_before": TWO_OFFERS, "wu_install": PARTIAL,
+                           "wu_search_after": SECOND_OFFER},
+        "reboot_reoffered": {"wu_install": dict(INSTALLED, reboot_required=True), "wu_search_after": OFFER},
+        "reboot_new": {"wu_install": dict(INSTALLED, reboot_required=True), "wu_search_after": SECOND_OFFER},
+        "missing_id": {"wu_search_before": dict(OFFER, updates=[{"title": "Unknown", "installed": False}])},
+        "other_id": {"wu_search_before": SECOND_OFFER},
         "partial": {"wu_install": dict(INSTALLED, failed=True, msg="Install aborted")},
         "final_reboot": {"wu_search_after": dict(EMPTY, reboot_required=True)},
         "reboot_ok": {"wu_install": dict(INSTALLED, reboot_required=True)},
@@ -99,7 +110,8 @@ def run(tmp_path_factory):
 
 @pytest.mark.parametrize("host", ["install_error", "post_error", "post_incomplete", "bad_count", "cancelled",
                                   "after_unknown", "check_incomplete", "partial", "reboot_missing",
-                                  "reboot_again", "unreachable", "disappeared"])
+                                  "reboot_again", "unreachable", "disappeared", "no_progress", "reboot_partial",
+                                  "reboot_reoffered", "other_id", "missing_id"])
 def test_inconclusive_operations_do_not_pass(run, host):
     hosts, overall, result = run
     assert hosts[host]["status"] == "failed", hosts[host]
@@ -124,3 +136,18 @@ def test_positive_evidence_and_pending_reboot(run):
     assert hosts["reboot_ok"]["rebooted"] and hosts["reboot_ok"]["status"] == "updated"
     assert hosts["unreachable"]["unreachable"]
     assert hosts["unreachable"]["update_phases"]["search_after"] == "unreachable"
+
+
+def test_reboot_is_not_an_installation_receipt(run):
+    hosts, _, _ = run
+    pending = hosts["no_progress"]
+    assert pending["reboot_required_after"] == "required" and not pending["rebooted"]
+    assert pending["update_phases"]["install"] == "incomplete"
+    assert pending["updates_remaining_after_count"] == 1
+    partial = hosts["reboot_partial"]
+    assert partial["rebooted"] and partial["update_phases"]["install"] == "incomplete"
+    assert partial["updates_installed"] == ["Cumulative Update"]
+    assert partial["updates_remaining_after_count"] == 1
+    assert hosts["reboot_reoffered"]["update_phases"]["install"] == "incomplete"
+    assert hosts["reboot_new"]["status"] == "updated"
+    assert hosts["reboot_new"]["updates_remaining_after_count"] == 1

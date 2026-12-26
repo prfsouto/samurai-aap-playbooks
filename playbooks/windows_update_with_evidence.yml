@@ -768,7 +768,7 @@
               Windows Update log on the host: Get-WindowsUpdateLog (writes to the desktop).
           when:
             - wu_action == 'Apply'
-            - wu_install_receipt.status != 'complete'
+            - wu_install_receipt.status not in ['complete', 'pending_reboot']
 
         # ------------------------------------------------------------------
         # Phase 4: Optional reboot (only after a successful Apply)
@@ -947,16 +947,28 @@
               not_applicable_check_mode
               {% endif %}
 
+        - name: "Reconcile the original offer with confirmed installations and the final search"
+          ansible.builtin.set_fact:
+            wu_install_receipt: "{{ wu_install_receipt | combine({'status': 'incomplete'}) }}"
+          when:
+            - wu_action == 'Apply'
+            - >-
+              wu_install_receipt.status == 'pending_reboot'
+              or (wu_before_receipt.ids | difference(wu_install_receipt.ids) | length) > 0
+              or (reboot_required_after == 'not_required' and
+                  (wu_install_receipt.ids | intersect(wu_after_receipt.ids) | length) > 0)
+
         - name: "Refuse an unconfirmed Apply outcome"
           ansible.builtin.fail:
             msg: >-
               {{ 'Windows Update still requires a reboot after restarting.'
-                 if reboot_required_after == 'required'
-                 else 'Updates were offered but no installation was confirmed. Reconcile before retrying.' }}
+                 if reboot_required_after == 'required' and (reboot_action.rebooted | default(false))
+                 else 'Windows Update installation incomplete. Reconcile the offered update IDs before retrying.' }}
           when:
             - wu_action == 'Apply'
             - >-
-              (reboot_required_after == 'required' and (reboot_action.rebooted | default(false)))
+              wu_install_receipt.status != 'complete'
+              or (reboot_required_after == 'required' and (reboot_action.rebooted | default(false)))
               or (reboot_required_after == 'not_required' and not updates_installed
                   and ((updates_available_before | length) > 0 or (updates_remaining_after | length) > 0))
 

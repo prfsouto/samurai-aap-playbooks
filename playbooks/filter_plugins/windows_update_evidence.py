@@ -23,19 +23,32 @@ def _outcome(result, rows, installing):
             or len(rows) != len(result["updates"]) or len(rows) != result["found_update_count"]
             or sum(row.get("installed") is True for row in rows) != result["installed_update_count"]):
         return "incomplete"
-    if installing and result["installed_update_count"] != len(rows) and not result["reboot_required"]:
-        return "incomplete"
+    if installing and result["installed_update_count"] != len(rows):
+        return "pending_reboot" if result["reboot_required"] else "incomplete"
     return "complete"
 
 
 def windows_update_receipt(result, installing=False):
     updates = result.get("updates")
-    values = updates.values() if isinstance(updates, Mapping) else updates if isinstance(updates, list) else []
-    rows = [row for row in values if isinstance(row, Mapping) and isinstance(row.get("title"), str)
-            and row["title"].strip() and isinstance(row.get("installed"), bool)]
+    pairs = updates.items() if isinstance(updates, Mapping) else (
+        (None, row) for row in (updates if isinstance(updates, list) else [])
+    )
+    by_id = {}
+    for key, row in pairs:
+        if (not isinstance(row, Mapping) or not isinstance(row.get("title"), str)
+                or not row["title"].strip() or not isinstance(row.get("installed"), bool)):
+            continue
+        update_id = row.get("id", key)
+        if not isinstance(update_id, str) or not update_id.strip():
+            continue
+        if key is not None and str(key).casefold() != update_id.casefold():
+            continue
+        by_id[update_id.casefold()] = row
+    selected = {key: row for key, row in by_id.items() if not installing or row["installed"]}
     return {
-        "status": _outcome(result, rows, installing),
-        "updates": [row for row in rows if not installing or row["installed"]],
+        "status": _outcome(result, by_id.values(), installing),
+        "updates": list(selected.values()),
+        "ids": list(selected),
     }
 
 
