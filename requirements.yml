@@ -6,5 +6,5 @@ collections:
   # o galaxy.ansible.com fora do ar (503 em 26/12/2026) nenhum job começava.
   - name: https://github.com/ansible-collections/ansible.windows.git
     type: git
-    version: 3.10.0
+    version: 98db4820cc64ffaecaa2098c367e0419b9e2143d  # 3.10.0
 roles: []
