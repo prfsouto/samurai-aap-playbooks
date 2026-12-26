@@ -8,11 +8,14 @@ too: ``pending`` names the areas the time ended in, and past the limit of names 
 
 It reads the rpm database, folder listings and file metadata, and the content of a file only to compare it with its package.
 No content leaves the host. The file names of a folder leave it when they are few; in a full folder, only the ``DOCUMENTS``
-the campaign copies by file. It runs with the account of the collection: what that account cannot open is counted under
-``unread``, never as empty, and under ``unread_unowned`` when it is a folder that no package brings. ``changed`` counts the
-files that a package names and this server altered or filled in. Data volumes and network mounts are left out, and so are
-/boot, /tmp, /var/tmp and the logs, caches and queues that packages keep under /var. The mount table reader is the one of
-collect_service_data_mounts.py, which arrives on stdin.
+the campaign copies by file. ``changed`` counts the files that a package names and this server altered or filled in. Data
+volumes and network mounts are left out, and so are /boot, /tmp, /var/tmp and the logs, caches and queues that packages keep
+under /var. The mount table reader is the one of collect_service_data_mounts.py, which arrives on stdin.
+
+It runs with the account of the collection. What that account cannot open is counted under ``unread``, with the packages that
+bring it in ``unread_packages``, and under ``unread_unowned`` when none does. ``closed`` says of each folder that did not open
+whether it is empty, from what its parent shows: true, false, or null when that does not tell. Only a folder that is certainly
+empty is not ``unread``.
 """
 import collections
 import hashlib
@@ -34,15 +37,21 @@ MAX_FOLDERS = 128
 MAX_ENTRIES = 20
 #: Nomes em /etc e /usr, contados os de dentro de cada pasta.
 MAX_SYSTEM_ENTRIES = 1000
-MAX_UNREAD = 10
+MAX_UNREAD = 100
 MAX_OWNERS = 5
 MAX_LINKS = 8
 COMPARE_LIMIT = 64 * 1024 * 1024
+#: No XFS o tamanho da pasta é a soma dos nomes dela: vazia, só o cabeçalho, com o número da pasta de cima em 4 ou 8 bytes.
+XFS_EMPTY = (6, 10)
+#: A instalação cria a pasta e põe a data do pacote em seguida. Bem depois disso, foi uma atualização que repôs a data.
+INSTALL_SECONDS = 60
+STAT_SECONDS = 5.0
 KNOWN_FOLDERS = ("/afs", "/home", "/media", "/mnt", "/opt", "/root", "/srv", "/usr/local", "/usr/share/nginx/html", "/var/adm",
                  "/var/db", "/var/empty", "/var/ftp", "/var/games", "/var/gopher", "/var/local", "/var/nis", "/var/opt",
                  "/var/preserve", "/var/spool/at", "/var/spool/cron", "/var/spool/mail", "/var/www", "/var/yp",
                  # Dentro do estado de um programa, o lugar do que o dono do servidor põe.
-                 "/var/lib/cloud/scripts", "/var/lib/cloud/seed", "/var/lib/pcp/pmdas", "/var/lib/systemd/linger")
+                 "/var/lib/cloud/scripts", "/var/lib/cloud/seed", "/var/lib/pcp/config/pmie", "/var/lib/pcp/config/pmlogger",
+                 "/var/lib/pcp/pmdas", "/var/lib/systemd/linger")
 #: O pacote que traz as pastas de "/", "/usr" e "/var" em toda versão.
 BASE_PACKAGE = "filesystem"
 #: As que só têm arquivo solto a ver, porque as pastas delas já são medidas uma a uma, e as vistas por inteiro. A ordem é a da
@@ -51,7 +60,9 @@ LOOSE_ONLY = ("/", "/var", "/var/lib", "/var/spool")
 SYSTEM_AREAS = ("/etc", "/usr")
 #: Os que a campanha copia por arquivo: nomeados mesmo em pasta cheia, para não contarem como perda.
 DOCUMENTS = frozenset(("/var/www/html/index.html", "/var/www/html/index.htm"))
-RPM_QUERY = "[%{=NAME}\t%{FILEFLAGS}\t%{FILEMODES}\t%{LONGFILESIZES}\t%{FILEMTIMES}\t%{FILEDIGESTS}\t%{FILENAMES}\n]"
+#: Uma linha por arquivo e, no fim de cada pacote, uma com a construção de que ele saiu.
+RPM_QUERY = ("[%{=NAME}\t%{FILEFLAGS}\t%{FILEMODES}\t%{LONGFILESIZES}\t%{FILEMTIMES}\t%{FILEDIGESTS}\t%{FILENAMES}\n]"
+             "%{NAME}\t%{SOURCERPM}\n")
 RPM_GHOST = 64
 #: ``%ghost %config``: o pacote só dá o nome do ajuste, e o servidor o preenche.
 RPM_SETTING = RPM_GHOST | 1
@@ -101,11 +112,22 @@ class Folder(object):
         self.path, self.packages, self.named, self.named_unread = path, sorted(packages), named, named_unread
         self.files, self.bytes, self.changed, self.unread, self.unread_unowned, self.complete = 0, 0, 0, 0, 0, True
         self.owners, self.entries, self.unread_paths, self.linked = collections.Counter(), [], [], set()
+        self.closed, self.unread_packages = [], set()
 
-    def miss(self, path):
+    def miss(self, path, packages=None):
+        """What nobody read, with the packages that bring it: none is a file of this server, None is not known."""
         self.unread += 1
+        self.unread_unowned += packages is not None and not packages
+        self.unread_packages.update(packages or ())
         if len(self.unread_paths) < self.named_unread:
             self.unread_paths.append(path)
+
+    def close(self, path, packages, empty):
+        """A folder the account cannot open. The one that is certainly empty has nothing to lose."""
+        if len(self.closed) < self.named_unread:
+            self.closed.append({"path": path, "empty": empty})
+        if not empty:
+            self.miss(path, packages)
 
     def add(self, path, info, owner, changed):
         size = info.st_size if stat.S_ISREG(info.st_mode) else 0
@@ -126,31 +148,43 @@ class Folder(object):
         """A folder no package brings, inside an area of the system: one line, with its names when they are few."""
         for path in inner.unread_paths:
             self.miss(path)
+        self.closed += inner.closed[:self.named_unread - len(self.closed)]
         self.complete = self.complete and inner.complete
         if inner.files or inner.unread:
             self.count(inner.path, inner.files, inner.bytes, inner.changed, inner.unread, complete=inner.complete,
-                       entries=inner.row()["entries"])
+                       entries=inner.row()["entries"], closed=inner.closed, unread_unowned=inner.unread_unowned)
 
     def row(self):
         named = [entry for entry in self.entries if self.files <= self.named or entry["path"] in DOCUMENTS]
         return dict(path=self.path, packages=self.packages, files=self.files, bytes=self.bytes, changed=self.changed,
                     entries=sorted(named, key=lambda row: row["path"]),
                     owners=[owner for owner, _ in self.owners.most_common(MAX_OWNERS)], unread=self.unread,
-                    unread_unowned=self.unread_unowned, unread_paths=sorted(self.unread_paths), complete=self.complete)
+                    unread_unowned=self.unread_unowned, unread_packages=sorted(self.unread_packages),
+                    unread_paths=sorted(self.unread_paths), closed=self.closed, complete=self.complete)
 
 
 class Collector(object):
     def __init__(self, mounts, root="", rpm=rpm_lines, mountinfo=None, clock=time.monotonic, budget=BUDGET_SECONDS):
         self.mounts, self.root, self.clock = mounts, root, clock
         self.deadline = clock() + budget
+        #: The mount table, and one mount point of each file system of the system disk.
+        self.table, self.system_mounts = (), {}
         self.elsewhere = self.other_disks(mountinfo)
         self.links = self.folder_links()
         #: A linha do rpm por caminho, os pacotes de cada pasta, e toda pasta que algum pacote traz ou usa.
         self.packaged, self.owned, self.brought = {}, {}, {"/"}
+        #: The build each package came from, and the packages that bring a service.
+        self.built_from, self.with_service = {}, set()
         for line in rpm():
-            package = Packaged(*line.split("\t", 6))
+            fields = line.split("\t", 6)
+            if len(fields) == 2:
+                self.built_from[fields[0]] = fields[1].rsplit("-", 2)[0] if "-" in fields[1] else fields[0]
+                continue
+            package = Packaged(*fields)
             path, mode = self.resolved(package.path), int(package.mode)
             self.packaged[path] = line
+            if path.startswith("/usr/lib/systemd/system/") and path.endswith(".service"):
+                self.with_service.add(package.name)
             if not stat.S_ISREG(mode):
                 self.owned.setdefault(path, set()).add(package.name)
             folder = path if stat.S_ISDIR(mode) else os.path.dirname(path)
@@ -169,13 +203,16 @@ class Collector(object):
                     mountinfo = handle.read()
             except OSError:
                 raise Unmeasured("mountinfo_unreadable")
-        last = {row[0]: row for row in self.mounts.parse_mountinfo(mountinfo)}
+        self.table = self.mounts.parse_mountinfo(mountinfo)
+        last = {row[0]: row for row in self.table}
         if "/" not in last:
             raise Unmeasured("system_mount_missing")
         device = last["/"][1]
         system = self.mounts.physical_disks(device)
-        return self.swap_files() | {point for point, row in last.items() if row[1] != device and (
+        others = {point for point, row in last.items() if row[1] != device and (
             row[2] in self.mounts.PSEUDO_FILESYSTEMS or not self.mounts.physical_disks(row[1]) & system)}
+        self.system_mounts = {row[1]: point for point, row in last.items() if point not in others}
+        return self.swap_files() | others
 
     def swap_files(self):
         """Swap in use is memory of this server, not a file somebody keeps."""
@@ -184,6 +221,15 @@ class Collector(object):
                 return {self.mounts.decode_mount_field(line.split()[0]) for line in handle.read().splitlines()[1:] if line.split()}
         except OSError:
             return set()
+
+    def used(self):
+        """What the file systems of the system disk hold, packages included: the ceiling for what the account cannot open."""
+        try:
+            found = [os.statvfs(self.root + point) for point in self.system_mounts.values()]
+        except OSError:
+            return None
+        return {"bytes": sum((row.f_blocks - row.f_bfree) * row.f_frsize for row in found),
+                "files": sum(row.f_files - row.f_ffree for row in found)}
 
     # ── Names ──
 
@@ -234,6 +280,42 @@ class Collector(object):
                      if path not in self.brought and not os.path.islink(self.root + path)]
         found = list(KNOWN_FOLDERS) + beside + self.children("/var/lib") + made_here
         return [path for path in dict.fromkeys(found) if path not in self.elsewhere and os.path.lexists(self.root + path)]
+
+    # ── What did not open ──
+
+    def brings(self, path):
+        """The packages that bring a path, and the ones of the same build that bring a service: RHEL 9 has httpd in two."""
+        package = self.package_of(path)
+        names = self.owned.get(path) or ({package.name} if package is not None else set())
+        builds = {self.built_from.get(name, name) for name in names}
+        return names | {name for name in self.with_service if self.built_from.get(name, name) in builds}
+
+    def born(self, path):
+        """When a folder was created, or 0. Python does not tell it."""
+        try:
+            said = subprocess.run(["stat", "--format=%W", self.root + path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=STAT_SECONDS).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
+        return int(said) if said.isdigit() else 0
+
+    def empty(self, path):
+        """Whether a folder the account cannot open has nothing in it, or None when there is no way to know.
+
+        XFS tells it by the size. In another file system the date does, when it is still the one of the package: only if the
+        package puts nothing in the folder, and if the date is of the installation, because an update sets it again.
+        """
+        try:
+            info = os.lstat(self.root + path)
+        except OSError:
+            return None
+        mount, package, inside = self.mounts.owning_mount(path, self.table), self.package_of(path), path + "/"
+        if mount is not None and mount[2] == "xfs":
+            return info.st_nlink == 2 and info.st_size in XFS_EMPTY
+        if (package is None or info.st_nlink != 2 or int(info.st_mtime) != int(package.mtime)
+                or any(name.startswith(inside) for name in self.packaged)):
+            return None
+        return 0 <= info.st_ctime - self.born(path) <= INSTALL_SECONDS or None
 
     # ── What each one holds ──
 
@@ -287,12 +369,12 @@ class Collector(object):
         except FileNotFoundError:
             return
         except OSError:
-            return folder.miss(path)
+            return folder.miss(path, self.brings(path))
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
             return
         delivered = self.delivered(path, info, package)
         if delivered is None:
-            folder.miss(path)
+            folder.miss(path, self.brings(path))
         elif not delivered:
             folder.add(path, info, "%s:%s" % (self.users.get(str(info.st_uid), info.st_uid),
                                               self.groups.get(str(info.st_gid), info.st_gid)), changed=package is not None)
@@ -305,8 +387,7 @@ class Collector(object):
         except (FileNotFoundError, NotADirectoryError):
             return []
         except OSError:
-            folder.miss(path)
-            folder.unread_unowned += path not in self.owned
+            folder.close(path, self.brings(path), self.empty(path))
             return []
         return [row for row in found if row[0] not in self.elsewhere and not row[0].endswith("/lost+found")]
 
@@ -367,7 +448,8 @@ class Collector(object):
         pending = [area.path for area in areas if not area.complete]
         return {"files": sum(area.files for area in areas), "bytes": sum(area.bytes for area in areas),
                 "unread": sum(area.unread for area in areas), "entries": entries, "pending": pending, "complete": not pending,
-                "unread_paths": sorted(path for area in areas for path in area.unread_paths)}
+                "unread_paths": sorted(path for area in areas for path in area.unread_paths),
+                "closed": [folder for area in areas for folder in area.closed]}
 
     def result(self):
         folders = self.folders()
@@ -378,8 +460,9 @@ class Collector(object):
             parent = os.path.dirname(path)
             beyond.setdefault(parent, Folder(parent)).miss(path)
         measured += beyond.values()
-        rows = [folder.row() for folder in measured if folder.files or folder.unread or not folder.complete]
+        rows = [folder.row() for folder in measured if folder.files or folder.unread or folder.closed or not folder.complete]
         return {"schema_version": SCHEMA, "status": "observed", "folders": rows, "system_files": self.system_files(set(folders)),
+                "swap_files": sorted(self.swap_files()), "used": self.used(),
                 "complete": len(folders) <= MAX_FOLDERS and all(folder.complete for folder in measured)}
 
 

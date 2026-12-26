@@ -2,6 +2,9 @@
 - name: "Prepare one real candidate per Controller slice"
   hosts: all
   gather_facts: false
+  vars:
+    # Discos de dados, arquivos do disco do sistema, ou os dois: sem nenhum, não há etapa de cópia nem pausa de A.
+    campaign_copies: "{{ data_sync_destination_intents | default([]) | length > 0 or samurai_system_disk_copy | default(false) | bool }}"
   tasks:
     - name: "Validate and load the reserved campaign member"
       ansible.builtin.include_tasks: tasks/campaign_member_entry.yml
@@ -139,10 +142,10 @@
             data_sync_cloud_region: "{{ replacement.region }}"
             data_sync_cloud_zone: "{{ replacement.availability_zone }}"
             data_sync_org_tag: samurai_organization_id
-          when: data_sync_destination_intents | default([]) | length > 0
+          when: campaign_copies | bool
 
         - name: "Open and perform seed"
-          when: data_sync_destination_intents | default([]) | length > 0
+          when: campaign_copies | bool
           block:
             - ansible.builtin.include_tasks:
                 file: tasks/campaign_copy_stage.yml
@@ -150,10 +153,13 @@
                   delegate_to: localhost
               vars:
                 campaign_copy_operation: open-seed
-            - ansible.builtin.include_role:
-                name: data_sync
-            - ansible.builtin.set_fact:
-                data_sync_done: "{{ campaign_data_sync_publication.ansible_stats.data.data_sync_done }}"
+            - name: "Copy the data volumes while the source keeps writing"
+              when: data_sync_items | length > 0
+              block:
+                - ansible.builtin.include_role:
+                    name: data_sync
+                - ansible.builtin.set_fact:
+                    data_sync_done: "{{ campaign_data_sync_publication.ansible_stats.data.data_sync_done }}"
 
         - name: "Read the source local accounts before any candidate service starts (AWS candidates only)"
           ansible.builtin.include_tasks:
@@ -170,6 +176,13 @@
             - not (samurai_candidate_windows | bool)
             - samurai_destination_provider == 'aws'
             - campaign_local_accounts_applicable | default(false) | bool
+
+        # Depois das contas, para cada arquivo chegar com o dono certo, e antes de um serviço da imagem usar as pastas.
+        - name: "Copy the system disk files while the source keeps writing"
+          ansible.builtin.include_role:
+            name: data_sync
+            tasks_from: system_disk
+          when: campaign_system_disk | default({}) | length > 0
 
         - name: "Bootstrap the candidate without formatting replicated volumes"
           ansible.builtin.include_role:
@@ -199,7 +212,7 @@
           when: not (samurai_candidate_windows | bool)
 
         - name: "Open and perform final delta"
-          when: data_sync_destination_intents | default([]) | length > 0
+          when: campaign_copies | bool
           block:
             - ansible.builtin.include_tasks:
                 file: tasks/campaign_copy_stage.yml
@@ -210,8 +223,10 @@
             - name: "Keep the FINAL generation the Engine opened for the destination reread"
               ansible.builtin.set_fact:
                 campaign_data_sync_final_generation: "{{ campaign_open_stage.json.generation | int }}"
-            - ansible.builtin.include_role:
+            - name: "Copy what changed on the data volumes"
+              ansible.builtin.include_role:
                 name: data_sync
+              when: data_sync_items | length > 0
             - name: "Mount each replicated filesystem after final copy"
               ansible.builtin.include_role:
                 name: bootstrap
@@ -230,11 +245,20 @@
                 error_action: stop
               when: samurai_candidate_windows | bool
 
+            - name: "Copy what changed on the system disk since the first pass"
+              ansible.builtin.include_role:
+                name: data_sync
+                tasks_from: system_disk
+              when: campaign_system_disk | length > 0
+
+            # Depois de toda cópia: a releitura prova o estado em que a ativação encontra os discos.
             - name: "Read the FINAL volumes back read-only for the destination reread"
               ansible.builtin.include_role:
                 name: data_sync
                 tasks_from: destination_reread
-              when: not (samurai_candidate_windows | bool)
+              when:
+                - not (samurai_candidate_windows | bool)
+                - data_sync_items | length > 0
 
         - name: "Publish the static document after data volumes are mounted"
           ansible.builtin.include_tasks: tasks/campaign_file_tree_apply.yml
@@ -255,7 +279,7 @@
             file: tasks/campaign_abort_release.yml
             apply:
               delegate_to: localhost
-          when: data_sync_destination_intents | default([]) | length > 0
+          when: campaign_copies | bool
         - name: Preserve the original preparation failure
           ansible.builtin.fail:
             msg: Candidate preparation failed; source recovery was checked separately

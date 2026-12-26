@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from ansible.plugins.filter.core import to_bool
 from jinja2 import StrictUndefined, UndefinedError
 from jinja2.nativetypes import NativeEnvironment
 
@@ -11,6 +12,7 @@ TASKS = PLAY["tasks"][1]["block"]
 CONTEXT = next(task for task in TASKS if task["name"] == "Bind data copy to the observed candidate")
 CLOUD = yaml.safe_load((ROOT / "roles/data_sync/tasks/cloud_source.yml").read_text())
 ENV = NativeEnvironment(undefined=StrictUndefined)
+ENV.filters["bool"] = to_bool
 
 
 def test_cloud_source_consumes_the_observed_candidate_context():
@@ -31,8 +33,12 @@ def test_cloud_source_consumes_the_observed_candidate_context():
     assert str(value) == "7"
 
 
-def test_stateless_campaign_does_not_require_data_context():
-    assert ENV.compile_expression(CONTEXT["when"])(data_sync_destination_intents=[]) is False
+@pytest.mark.parametrize("sent,copies", [
+    ({}, False), ({"data_sync_destination_intents": []}, False), ({"data_sync_destination_intents": [{"id": 1}]}, True),
+    ({"samurai_system_disk_copy": True}, True), ({"samurai_system_disk_copy": False}, False)])
+def test_only_a_campaign_that_copies_requires_data_context(sent, copies):
+    campaign_copies = ENV.from_string(PLAY["vars"]["campaign_copies"]).render(**sent)
+    assert ENV.compile_expression(CONTEXT["when"])(campaign_copies=campaign_copies) is copies
 
 
 @pytest.mark.parametrize("field", ["instance_id", "region", "availability_zone"])

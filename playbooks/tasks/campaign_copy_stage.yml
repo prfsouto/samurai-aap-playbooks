@@ -46,10 +46,14 @@
     - ansible.builtin.assert:
         that:
           - campaign_open_stage.json.opened | default(false) | bool
-          - campaign_open_stage.json.data_sync_items | default([]) | length > 0
-          - campaign_open_stage.json.data_sync_items | map(attribute='stage') | unique | list == [ 'seed' if campaign_copy_operation == 'open-seed' else 'final' ]
+          - campaign_copy_items | length > 0
+          - campaign_copy_items | map(attribute='stage') | unique | list == [ 'seed' if campaign_copy_operation == 'open-seed' else 'final' ]
         fail_msg: "The Engine did not authorize the requested copy stage with execution evidence"
         quiet: true
+      vars:
+        campaign_copy_items: >-
+          {{ campaign_open_stage.json.data_sync_items | default([])
+             + ([campaign_open_stage.json.system_disk] if campaign_open_stage.json.system_disk | default(none) is mapping else []) }}
   rescue:
     - ansible.builtin.include_tasks: campaign_callback_diagnostic.yml
       vars:
@@ -60,4 +64,5 @@
 
 - name: "Use only the execution items returned by the Engine"
   ansible.builtin.set_fact:
-    data_sync_items: "{{ campaign_open_stage.json.data_sync_items }}"
+    data_sync_items: "{{ campaign_open_stage.json.data_sync_items | default([]) }}"
+    campaign_system_disk: "{{ campaign_open_stage.json.system_disk | default({}, true) }}"

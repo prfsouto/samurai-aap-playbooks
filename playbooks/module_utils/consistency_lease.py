@@ -84,17 +84,21 @@ def verify_candidate_receipt(parameters, *, source_instance_id):
 
 
 class FilesystemFence:
-    def __init__(self, *, store, filesystem, boot_id, lister=None):
+    """``services`` só existe quando a troca copia o disco do sistema: ele não congela, então quem grava nele para."""
+
+    def __init__(self, *, store, filesystem, boot_id, lister=None, services=None):
         self.store = store
         self.filesystem = filesystem
         self.boot_id = boot_id
         self.lister = lister
+        self.services = services
 
     def execute(self, command):
         scope = command['scope']
         action = scope['action']
         mounts = sorted(command['parameters']['volumes'], key=lambda v: (v.get('stable_id', ''), v['mount_point']))
-        self.filesystem.validate(mounts)
+        if mounts or self.services is None:
+            self.filesystem.validate(mounts)
         if action == 'measure_reference':
             return self.measure_reference(scope, mounts)
         if action == 'deactivate_candidate':
@@ -142,6 +146,8 @@ class FilesystemFence:
                 self.filesystem.make_writable(volume['mount_point'])
                 self.filesystem.confirm_writable(volume['mount_point'])
             record['fstab_receipt'] = self.filesystem.boot.activate(mounts)
+            if self.services is not None:
+                record['services_here'] = self.services.activate()
             record['state'] = 'CANDIDATE_WRITABLE'
             self.store.write(record)
             return self.evidence(record)
@@ -156,6 +162,7 @@ class FilesystemFence:
                 try:
                     for volume in mounts:
                         self.filesystem.confirm_writable(volume['mount_point'])
+                    self._start_services(record)
                 except Exception:
                     # A writable check that fails means ownership may still
                     # exist; the normal inspect path keeps the refusal.
@@ -194,10 +201,24 @@ class FilesystemFence:
         for volume in (() if boot_readonly or record.get('protection') == 'boot_read_only' else mounts):
             if self.filesystem.freeze(volume['mount_point']):
                 self._refuse_lost_fence(record)
+        self._prove_services_stopped(record, untouched=action == 'transfer' and record['state'] == 'HELD')
         if action == 'transfer':
             record['state'] = 'TRANSFERRED'
             self.store.write(record)
         return self.evidence(record)
+
+    def _start_services(self, record):
+        if record.get('services') is not None:
+            self.services.start(record['services'])
+
+    def _prove_services_stopped(self, record, untouched=False):
+        """Na passagem para B, prova também que nenhum arquivo da cópia mudou desde a parada."""
+        if record.get('services') is None:
+            return
+        try:
+            (self.services.verify_untouched if untouched else self.services.verify)(record['services'])
+        except RuntimeError as lost:
+            self._refuse_lost_fence(record, str(lost))
 
     def measure_reference(self, scope, mounts):
         """Lê o conteúdo da origem sob a cerca HELD, sem regravar o journal numa medição normal.
@@ -259,11 +280,15 @@ class FilesystemFence:
             if (not self.filesystem.boot.verify(mounts)
                     or not all(self.filesystem.is_readonly(v['mount_point']) for v in mounts)):
                 raise FenceRejected('Candidate read-only state no longer holds')
+            if record.get('services') is not None:
+                self.services.verify(record['services'])
             return self.evidence(record)
         if record['state'] not in ('CANDIDATE_WRITABLE', 'ACTIVATING'):
             raise FenceRejected('Candidate is not writable; there is no write authority to block')
         # B reiniciada sobe gravável pelo fstab: o bloqueio é o mesmo, e a prova dele vem logo abaixo.
         record['boot_id'] = self.boot_id
+        if self.services is not None:
+            self._stop_services(record, patient=False)
         self.filesystem.boot.protect(mounts, self.filesystem.boot.capture(mounts))
         for volume in mounts:
             self.filesystem.make_readonly(volume['mount_point'])
@@ -274,6 +299,14 @@ class FilesystemFence:
         record['scope'] = scope
         self.store.write(record)
         return self.evidence(record)
+
+    def _stop_services(self, record, patient=True):
+        """Cada passo da parada vai para o diário antes de acontecer: a volta parte dele."""
+        def save(stopped):
+            record['services'] = stopped
+            self.store.write(record)
+
+        self.services.stop(save, patient)
 
     def restore_source(self, scope, mounts, parameters=None):
         """Devolve a escrita à origem (fstab rw + thaw) depois da confirmação da troca.
@@ -317,6 +350,7 @@ class FilesystemFence:
         for volume in mounts:
             self.filesystem.confirm_writable(volume['mount_point'])
         self.filesystem.boot.restore(record['boot_entries'])
+        self._start_services(record)
         record['state'] = 'RELEASED'
         record['scope'] = scope
         self.store.write(record)
@@ -327,6 +361,7 @@ class FilesystemFence:
             self.filesystem.is_readonly(v['mount_point']) for v in mounts)
 
     def _prove_still_held(self, record, mounts):
+        self._prove_services_stopped(record)
         if record.get('protection') == 'boot_read_only':
             # Sem re-freeze, a prova da cerca é o boot e o RO; repetida depois da leitura.
             if not self._boot_read_only_holds(mounts):
@@ -336,8 +371,8 @@ class FilesystemFence:
             if self.filesystem.freeze(volume['mount_point']):
                 self._refuse_lost_fence(record)
 
-    def _refuse_lost_fence(self, record):
-        """A cerca caiu por fora e a prova acabou de congelar de novo.
+    def _refuse_lost_fence(self, record, why='Source fence was lost'):
+        """A cerca caiu por fora e a prova acabou de congelar de novo, ou um serviço parado voltou a gravar.
 
         Antes da transferência nada saiu de A: devolve a escrita e recusa, sem deixar volume congelado. O diário
         passa por RELEASING, que o release_abort seguinte termina se a devolução for interrompida.
@@ -347,14 +382,14 @@ class FilesystemFence:
         if record['state'] != 'HELD':
             record.update(state='UNCERTAIN', lost_after_transfer=True)
             self.store.write(record)
-            raise FenceRejected('Source fence was lost; refusing continuity proof')
+            raise FenceRejected('%s; refusing continuity proof' % why)
         record['state'] = 'RELEASING'
         self.store.write(record)
         self._compensate_owned(record)
         record.update(state='RELEASED', frozen=[])
         self.store.write(record)
-        lost = FenceRejected('Source fence was lost; refusing continuity proof. The source server is writing '
-                             'again. Roll back, then start the replacement again')
+        lost = FenceRejected('%s; refusing continuity proof. The source server is writing '
+                             'again. Roll back, then start the replacement again' % why)
         lost.source_state = 'RELEASED'
         raise lost
 
@@ -377,6 +412,8 @@ class FilesystemFence:
         self.store.write(record)
         uncertain_io = False
         try:
+            if self.services is not None:
+                self._stop_services(record)
             self.filesystem.boot.protect(mounts, record['boot_entries'])
             if not self.filesystem.boot.verify(mounts):
                 raise FenceRejected('Source read-only boot fence was not persisted')
@@ -416,6 +453,7 @@ class FilesystemFence:
             errors.append(exc)
         if errors:
             raise FenceRejected('Source recovery did not confirm every owned filesystem') from errors[0]
+        self._start_services(record)
 
     def release(self, record, mounts, boot_readonly=False):
         if record['state'] == 'RELEASED':
@@ -432,6 +470,7 @@ class FilesystemFence:
         for volume in mounts:
             self.filesystem.confirm_writable(volume['mount_point'])
         self.filesystem.boot.restore(record['boot_entries'])
+        self._start_services(record)
         record['state'] = 'RELEASED'
         self.store.write(record)
         return self.evidence(record)
@@ -445,6 +484,9 @@ class FilesystemFence:
             result['source_fstab'] = source_fstab(record['boot_entries'], record.get('volumes') or [])
         if record.get('fstab_receipt') is not None:
             result['fstab_receipt'] = record['fstab_receipt']
+        for name in ('services', 'services_here'):
+            if record.get(name) is not None:
+                result[name] = record[name]
         return result
 
 

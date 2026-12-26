@@ -75,7 +75,7 @@
               - samurai_consistency_command.scope.organization_id | int > 0
               - samurai_consistency_command.scope.execution_id | int > 0
               - samurai_consistency_command.scope.generation | int > 0
-              - samurai_consistency_command.parameters.volumes | length > 0
+              - samurai_consistency_command.parameters.volumes | length > 0 or samurai_consistency_command.parameters.system_disk is defined
         # O mesmo coletor que mediu A no inventário: a prova compara onde o banco guarda o estado nos dois servidores.
         - name: Measure where the databases of the new server keep their state
           ansible.builtin.command:
