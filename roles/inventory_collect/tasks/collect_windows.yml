@@ -199,9 +199,13 @@
         {{ inventory_collect_windows_iis_function.stdout | from_json
            if (inventory_collect_windows_iis_function.rc | default(1)) == 0
            else {'schema_version': 'samurai.windows_iis_function_observation/v1', 'observation_state': 'unavailable'} }}
-      # Chegar até aqui pela conexão da máquina prova a conversa SSH usada
-      # por esta coleta — o OpenSSH nativo do Windows Server.
-      ssh_ok: true
+      # A leitura remota bem-sucedida comprova apenas o transporte usado pelo coletor.
+      ssh_ok: >-
+        {{ (ansible_connection | default('')) == 'ssh' and
+           ((inventory_collect_windows_security | default({})).rc | default(1)) == 0 }}
+      winrm_ok: >-
+        {{ (ansible_connection | default('')) == 'winrm' and
+           ((inventory_collect_windows_security | default({})).rc | default(1)) == 0 }}
       # cloud-init não existe na plataforma: evidência indisponível declarada,
       # nunca um falso "ok" (o playbook de validação só cobra as capabilities
       # que a policy da plataforma declarar).
