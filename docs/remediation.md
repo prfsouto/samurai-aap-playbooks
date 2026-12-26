@@ -253,6 +253,18 @@ Safety model:
    and services that stop by design (Windows Update, BITS, licensing, update
    agents) are left out by default.
 
+Each host summary records `update_phases.search_before`, `install` and
+`search_after`. A complete search may find zero updates. A failed, cancelled
+or incomplete Windows Update operation fails the host. A missing count is
+`null` when the operation cannot be measured. Confirmed installs remain in
+the summary even when the final search fails. Reconcile these hosts before
+retrying. Each update offered initially needs its own installation receipt.
+After a confirmed reboot the same update ID still offered makes the result
+incomplete. A different ID can be newly applicable, even with the same title.
+If Windows still requests a reboot after one restart, the run fails
+without a second automatic restart. An AAP cancellation may interrupt the
+play before any summary is written. Check the Controller job separately.
+
 The normal remediation call only needs `HOSTNAMES` + `ACTION`. Everything else
 (`ALLOW_REBOOT`, `WU_CATEGORIES`, `EXCLUDE_KB`, `WU_SERVER_SELECTION`,
 `BECOME_SYSTEM`, `LOG_LEVEL`, connection overrides, …) is optional with a working

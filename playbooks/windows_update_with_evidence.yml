@@ -602,11 +602,13 @@
           become_method: ansible.builtin.runas
           become_user: SYSTEM
           register: wu_search_before
+          ignore_errors: true  # Preserve failed and the module's receipt for the host summary.
           ignore_unreachable: true
 
         - name: "Record that the host became unreachable (update search)"
           ansible.builtin.set_fact:
             wu_unreachable: true
+            wu_before_receipt: {status: unreachable}
           when: wu_search_before.unreachable | default(false)
 
         - name: "Fail when the host became unreachable (update search)"
@@ -616,16 +618,18 @@
               {{ wu_search_before.msg | default('connection lost') }}
           when: wu_search_before.unreachable | default(false)
 
+        - name: "Check the initial Windows Update receipt"
+          ansible.builtin.set_fact:
+            wu_before_receipt: "{{ wu_search_before | samurai_windows_update_receipt }}"
+
+        - name: "Require a complete search before installing"
+          ansible.builtin.fail:
+            msg: "Windows Update initial search {{ wu_before_receipt.status }}. {{ wu_search_before.msg | default('') }}"
+          when: wu_before_receipt.status != 'complete'
+
         - name: "Normalize the search result into a list"
           ansible.builtin.set_fact:
-            # ansible.windows < 2.0 returns `updates` as a dict keyed by update
-            # id; >= 2.0 returns a list. Accept both.
-            updates_available_before: >-
-              {{
-                (wu_search_before.updates | default({})).values() | list
-                if (wu_search_before.updates | default({})) is mapping
-                else (wu_search_before.updates | default([]) | list)
-              }}
+            updates_available_before: "{{ wu_before_receipt.updates }}"
 
         - name: "Write updates_available_before.txt"
           ansible.windows.win_copy:
@@ -657,13 +661,14 @@
           become_user: SYSTEM
           register: wu_install
           changed_when: wu_install.installed_update_count | default(0) | int > 0
-          failed_when: false
+          ignore_errors: true  # Record partial installs before failing this host.
           ignore_unreachable: true  # #56 — see "Search available Windows Updates (before)"
           when: wu_action == 'Apply'
 
         - name: "Record that the host became unreachable (update install)"
           ansible.builtin.set_fact:
             wu_unreachable: true
+            wu_install_receipt: {status: unreachable}
           when: wu_install.unreachable | default(false)
 
         - name: "Fail when the host became unreachable (update install)"
@@ -673,15 +678,14 @@
               (updates may be partially installed): {{ wu_install.msg | default('connection lost') }}
           when: wu_install.unreachable | default(false)
 
+        - name: "Check the installation receipt"
+          ansible.builtin.set_fact:
+            wu_install_receipt: "{{ wu_install | samurai_windows_update_receipt(installing=true) }}"
+          when: wu_action == 'Apply'
+
         - name: "Normalize the install result into a list"
           ansible.builtin.set_fact:
-            updates_installed: >-
-              {{
-                ((wu_install.updates | default({})).values() | list
-                 if (wu_install.updates | default({})) is mapping
-                 else (wu_install.updates | default([]) | list))
-                | selectattr('installed', 'defined') | selectattr('installed') | list
-              }}
+            updates_installed: "{{ wu_install_receipt.updates }}"
           when: wu_action == 'Apply'
 
         - name: "Write update_result.json"
@@ -690,11 +694,12 @@
             content: |
               {% if wu_action == 'Apply' %}
               {{ {
-                   'found_update_count': wu_install.found_update_count | default(0),
-                   'installed_update_count': wu_install.installed_update_count | default(0),
-                   'failed_update_count': wu_install.failed_update_count | default(0),
-                   'reboot_required': wu_install.reboot_required | default(false),
-                   'failed': wu_install.failed | default(false),
+                   'found_update_count': wu_install.found_update_count | default(none),
+                   'installed_update_count': wu_install.installed_update_count | default(none),
+                   'failed_update_count': wu_install.failed_update_count | default(none),
+                   'reboot_required': wu_install.reboot_required | default(none),
+                   'failed': wu_install_receipt.status != 'complete',
+                   'status': wu_install_receipt.status,
                    'msg': wu_install.msg | default(''),
                    'updates': updates_installed | default([])
                  } | to_nice_json }}
@@ -716,7 +721,7 @@
               - "host={{ inventory_hostname }} action={{ wu_action }} categories={{ wu_category_list | join(',') }}"
               - "updates_available_before={{ updates_available_before | length }}"
               - "updates_installed={{ (updates_installed | default([])) | length }}"
-              - "updates_failed={{ wu_install.failed_update_count | default(0) }}"
+              - "updates_failed={{ wu_install.failed_update_count | default('unknown') }}"
               - "evidence_dir={{ evidence_dir }}"
               - "reboot_required_before={{ reboot_required_before }}"
               - "reboot_required_after={{ wu_install.reboot_required | default('not_yet_computed') }}"
@@ -753,9 +758,9 @@
         - name: "Fail playbook when the update run reported failures"
           ansible.builtin.fail:
             msg: |
-              Windows Update failed on {{ inventory_hostname }}
-              (failed_update_count={{ wu_install.failed_update_count | default(0) }},
-               installed={{ wu_install.installed_update_count | default(0) }}).
+              Windows Update installation {{ wu_install_receipt.status }} on {{ inventory_hostname }}
+              (failed_update_count={{ wu_install.failed_update_count | default('unknown') }},
+               installed={{ wu_install.installed_update_count | default('unknown') }}).
               Module message: {{ wu_install.msg | default('no message returned') }}
               Evidence files:
               - {{ evidence_dir }}\update_result.json
@@ -763,7 +768,7 @@
               Windows Update log on the host: Get-WindowsUpdateLog (writes to the desktop).
           when:
             - wu_action == 'Apply'
-            - (wu_install.failed | default(false)) | bool or (wu_install.failed_update_count | default(0) | int) > 0
+            - wu_install_receipt.status not in ['complete', 'pending_reboot']
 
         # ------------------------------------------------------------------
         # Phase 4: Optional reboot (only after a successful Apply)
@@ -778,6 +783,21 @@
             - wu_allow_reboot | bool
             - (wu_install.reboot_required | default(false)) | bool
           register: reboot_action
+          ignore_unreachable: true
+
+        - name: "Record loss of contact during reboot"
+          ansible.builtin.set_fact:
+            wu_unreachable: true
+          when: reboot_action.unreachable | default(false)
+
+        - name: "Require evidence of the requested reboot"
+          ansible.builtin.fail:
+            msg: "Windows Update reboot not confirmed. {{ reboot_action.msg | default('') }}"
+          when:
+            - wu_action == 'Apply'
+            - wu_allow_reboot | bool
+            - wu_install.reboot_required
+            - reboot_action.rebooted | default(false) is not sameas true or reboot_action.unreachable | default(false)
 
         # ------------------------------------------------------------------
         # Phase 5: Post-check (only runs after Apply)
@@ -840,22 +860,22 @@
           changed_when: false
           when: wu_action == 'Apply'
 
+        - name: "Require a measured post-install reboot state"
+          ansible.builtin.fail:
+            msg: "Windows Update post-install reboot state incomplete."
+          when:
+            - wu_action == 'Apply'
+            - (reboot_after_raw.stdout | default('') | trim).splitlines() | first | default('') not in ['status=yes', 'status=no']
+
         - name: "Compute reboot_required_after status"
           ansible.builtin.set_fact:
             reboot_required_after: >-
               {{
                 'not_applicable_check_mode' if wu_action != 'Apply'
-                else ('required' if 'status=yes' in (reboot_after_raw.stdout | default('')) else 'not_required')
+                else ('required' if 'status=yes' in reboot_after_raw.stdout
+                       or (wu_install.reboot_required and not (reboot_action.rebooted | default(false)))
+                       else 'not_required')
               }}
-
-        - name: "Write pending_reboot_after.txt"
-          ansible.windows.win_copy:
-            dest: "{{ evidence_dir }}\\pending_reboot_after.txt"
-            content: |
-              status: {{ reboot_required_after }}
-              rebooted: {{ (reboot_action.rebooted | default(false)) | bool }}
-              ---
-              {{ reboot_after_raw.stdout | default('not_applicable') }}
 
         # ---- remaining updates after -------------------------------------
         - name: "Search remaining Windows Updates (after)"
@@ -868,13 +888,14 @@
           become_method: ansible.builtin.runas
           become_user: SYSTEM
           register: wu_search_after
-          failed_when: false
+          ignore_errors: true
           ignore_unreachable: true  # #56 — see "Search available Windows Updates (before)"
           when: wu_action == 'Apply'
 
         - name: "Record that the host became unreachable (post-update search)"
           ansible.builtin.set_fact:
             wu_unreachable: true
+            wu_after_receipt: {status: unreachable}
           when: wu_search_after.unreachable | default(false)
 
         - name: "Fail when the host became unreachable (post-update search)"
@@ -884,15 +905,32 @@
               {{ wu_search_after.msg | default('connection lost') }}
           when: wu_search_after.unreachable | default(false)
 
+        - name: "Check the post-install search receipt"
+          ansible.builtin.set_fact:
+            wu_after_receipt: "{{ wu_search_after | samurai_windows_update_receipt }}"
+          when: wu_action == 'Apply'
+
+        - name: "Require a complete search after installation"
+          ansible.builtin.fail:
+            msg: "Windows Update final search {{ wu_after_receipt.status }}. {{ wu_search_after.msg | default('') }}"
+          when:
+            - wu_action == 'Apply'
+            - wu_after_receipt.status != 'complete'
+
         - name: "Normalize the post-run search result into a list"
           ansible.builtin.set_fact:
-            updates_remaining_after: >-
-              {{
-                (wu_search_after.updates | default({})).values() | list
-                if (wu_search_after.updates | default({})) is mapping
-                else (wu_search_after.updates | default([]) | list)
-              }}
+            updates_remaining_after: "{{ wu_after_receipt.updates }}"
+            reboot_required_after: "{{ 'required' if wu_search_after.reboot_required else reboot_required_after }}"
           when: wu_action == 'Apply'
+
+        - name: "Write pending_reboot_after.txt"
+          ansible.windows.win_copy:
+            dest: "{{ evidence_dir }}\\pending_reboot_after.txt"
+            content: |
+              status: {{ reboot_required_after }}
+              rebooted: {{ (reboot_action.rebooted | default(false)) | bool }}
+              ---
+              {{ reboot_after_raw.stdout | default('not_applicable') }}
 
         - name: "Write updates_remaining_after.txt"
           ansible.windows.win_copy:
@@ -908,6 +946,31 @@
               {% else %}
               not_applicable_check_mode
               {% endif %}
+
+        - name: "Reconcile the original offer with confirmed installations and the final search"
+          ansible.builtin.set_fact:
+            wu_install_receipt: "{{ wu_install_receipt | combine({'status': 'incomplete'}) }}"
+          when:
+            - wu_action == 'Apply'
+            - >-
+              wu_install_receipt.status == 'pending_reboot'
+              or (wu_before_receipt.ids | difference(wu_install_receipt.ids) | length) > 0
+              or (reboot_required_after == 'not_required' and
+                  (wu_install_receipt.ids | intersect(wu_after_receipt.ids) | length) > 0)
+
+        - name: "Refuse an unconfirmed Apply outcome"
+          ansible.builtin.fail:
+            msg: >-
+              {{ 'Windows Update still requires a reboot after restarting.'
+                 if reboot_required_after == 'required' and (reboot_action.rebooted | default(false))
+                 else 'Windows Update installation incomplete. Reconcile the offered update IDs before retrying.' }}
+          when:
+            - wu_action == 'Apply'
+            - >-
+              wu_install_receipt.status != 'complete'
+              or (reboot_required_after == 'required' and (reboot_action.rebooted | default(false)))
+              or (reboot_required_after == 'not_required' and not updates_installed
+                  and ((updates_available_before | length) > 0 or (updates_remaining_after | length) > 0))
 
         # ---- failed services after ---------------------------------------
         - name: "List automatic services that are not running (after)"
@@ -1172,19 +1235,25 @@
               distribution_version: "{{ ansible_distribution_version | default('unknown') }}"
               os_build: "{{ ansible_kernel | default('unknown') }}"
               action: "{{ wu_action }}"
+              update_phases:
+                search_before: "{{ wu_before_receipt.status | default('not_run') }}"
+                install: "{{ wu_install_receipt.status | default('not_run') }}"
+                search_after: "{{ wu_after_receipt.status | default('not_run') }}"
               categories: "{{ wu_category_list }}"
               exclude_kb: "{{ wu_reject_list }}"
               server_selection: "{{ wu_server_selection }}"
               log_level: "{{ wu_log_level }}"
-              updates_available_before_count: "{{ updates_available_before | default([]) | length }}"
+              updates_available_before_count: "{{ updates_available_before | length if updates_available_before is defined else none }}"
               updates_available_before: "{{ updates_available_before | default([]) | map(attribute='title') | list }}"
-              updates_installed_count: "{{ updates_installed | default([]) | length }}"
+              updates_installed_count: >-
+                {{ updates_installed | length if updates_installed is defined and
+                   (updates_installed or wu_install_receipt.status == 'complete') else none }}
               updates_installed: "{{ updates_installed | default([]) | map(attribute='title') | list }}"
-              updates_failed_count: "{{ wu_install.failed_update_count | default(0) | int }}"
-              updates_remaining_after_count: "{{ updates_remaining_after | default([]) | length }}"
+              updates_failed_count: "{{ wu_install.failed_update_count | default(none) }}"
+              updates_remaining_after_count: "{{ updates_remaining_after | length if updates_remaining_after is defined else none }}"
               hotfixes_added: "{{ hotfixes_added | default([]) }}"
               reboot_required_before: "{{ reboot_required_before | default('unknown') }}"
-              reboot_required_after: "{{ reboot_required_after | default('not_applicable_check_mode') }}"
+              reboot_required_after: "{{ reboot_required_after | default('unknown' if wu_action == 'Apply' else 'not_applicable_check_mode') }}"
               allow_reboot: "{{ wu_allow_reboot | bool }}"
               allow_reboot_source: "{{ wu_reboot_source }}"
               rebooted: "{{ (reboot_action.rebooted | default(false)) | bool }}"
