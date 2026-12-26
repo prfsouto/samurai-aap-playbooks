@@ -2,6 +2,9 @@
 collections:
   # Required by windows_update_with_evidence.yml (win_updates, win_shell,
   # win_copy, win_file, win_reboot).
-  - name: ansible.windows
-    version: ">=1.13.0"
+  # Vem do GitHub, como o próprio projeto: o AAP baixa esta lista a cada job, e com
+  # o galaxy.ansible.com fora do ar (503 em 26/12/2026) nenhum job começava.
+  - name: https://github.com/ansible-collections/ansible.windows.git
+    type: git
+    version: 3.10.0
 roles: []
