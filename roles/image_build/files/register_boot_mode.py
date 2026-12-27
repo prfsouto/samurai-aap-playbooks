@@ -13,7 +13,7 @@ _BOOT_MODES = ("legacy-bios",)
 _DISK_KEYS = ("DeleteOnTermination", "Iops", "SnapshotId", "Throughput", "VolumeSize", "VolumeType")
 _COPIED = ("Architecture", "Description", "EnaSupport", "ImdsSupport", "RootDeviceName", "SriovNetSupport",
            "VirtualizationType")
-_ATTEMPTS, _DELAY_SECONDS = 20, 6
+_ATTEMPTS, _DELAY_SECONDS, _CLEAR_READS = 20, 6, 3
 
 
 class BootModeError(RuntimeError):
@@ -50,6 +50,24 @@ def _available(call, image_id, sleep):
     raise BootModeError(f"{image_id}: {problem}")
 
 
+def _remove(call, name, value, sleep):
+    """Deregister what the filter finds until AWS stops listing it, even when an answer is lost."""
+    clear, problem = 0, "AWS still lists it"
+    for attempt in range(_ATTEMPTS):
+        if attempt:
+            sleep(_DELAY_SECONDS)
+        try:
+            rows = call("describe-images", "--owners", "self", "--filters", f"Name={name},Values={value}").get("Images")
+            clear = 0 if rows else clear + 1
+            for row in rows or []:
+                call("deregister-image", "--image-id", row["ImageId"])
+        except BootModeError as exc:
+            clear, problem = 0, str(exc)
+        if clear == _CLEAR_READS:
+            return
+    raise BootModeError(f"remove by hand the image with {name} {value}: {problem}")
+
+
 def registration(image, boot_mode):
     """The same image, disks and tags, with another boot mode. The tag names the AMI its snapshots were created for."""
     disks = [
@@ -75,16 +93,20 @@ def register(call, image_id, boot_mode, sleep=time.sleep):
     image = _available(call, image_id, sleep)
     if image.get("BootMode") == boot_mode:
         return image_id
-    new_id = call("register-image", "--cli-input-json", json.dumps(registration(image, boot_mode)))["ImageId"]
     try:
+        new_id = call("register-image", "--cli-input-json", json.dumps(registration(image, boot_mode)))["ImageId"]
         new = _available(call, new_id, sleep)
         # Without the usage operation the operating system would run unlicensed.
         if (new.get("BootMode"), new.get("UsageOperation")) != (boot_mode, image.get("UsageOperation")):
             raise BootModeError(f"{new_id} differs from {image_id} in more than the boot mode")
-        call("deregister-image", "--image-id", image_id)
-    except BootModeError:
-        call("deregister-image", "--image-id", new_id)
+    except BootModeError as exc:
+        # The tag goes in the request: it also finds an image whose registration did not answer.
+        try:
+            _remove(call, f"tag:{CREATED_AS}", image_id, sleep)
+        except BootModeError as left:
+            raise BootModeError(f"{exc}; {left}") from exc
         raise
+    _remove(call, "image-id", image_id, sleep)
     return new_id
 
 
