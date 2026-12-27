@@ -309,8 +309,9 @@ def databases_in_use(command=run):
 
 
 def unit_definition(unit, command=run):
-    """Main process, the files systemd reads to start the unit, and the programs it executes."""
-    names = ("MainPID", "FragmentPath", "DropInPaths", "EnvironmentFiles", "ExecStartPre", "ExecStart", "ExecStartPost")
+    """Main process, the files systemd reads to start the unit, the programs it executes, and the units that start it."""
+    names = ("MainPID", "FragmentPath", "DropInPaths", "EnvironmentFiles", "TriggeredBy",
+             "ExecStartPre", "ExecStart", "ExecStartPost")
     rc, out, _ = command(["systemctl", "show", "--no-pager", "--property=" + ",".join(names), unit])
     fields = {name: [] for name in names}
     for line in out.splitlines():
@@ -321,10 +322,11 @@ def unit_definition(unit, command=run):
         raise Unmeasured("unit_not_readable")
     environment = [path for value in fields["EnvironmentFiles"]
                    for path in glob.glob(re.sub(r" \(ignore_errors=(yes|no)\)$", "", value))]
-    programs = [found.group(1) for name in names[4:] for value in fields[name]
+    programs = [found.group(1) for name in names[5:] for value in fields[name]
                 for found in [re.search(r"path=(\S+)", value)] if found]
     pid = (fields["MainPID"] or ["0"])[0]
-    return pid, fields["FragmentPath"] + shlex.split(" ".join(fields["DropInPaths"])) + environment, programs
+    return (pid, fields["FragmentPath"] + shlex.split(" ".join(fields["DropInPaths"])) + environment, programs,
+            sorted(" ".join(fields["TriggeredBy"]).split()))
 
 
 def process_facts(pid):
@@ -565,7 +567,7 @@ def left_behind(path, packages, exact):
 
 def measure_unit(unit, packages, spent, command=run):
     engine = engine_of(unit)
-    pid, definition, programs = unit_definition(unit, command)
+    pid, definition, programs, triggers = unit_definition(unit, command)
     if pid == "0":
         raise Unmeasured("unit_not_running")
     files, refused = carried_files(unit, packages, spent)
@@ -577,7 +579,7 @@ def measure_unit(unit, packages, spent, command=run):
             known.add(path)
             refused.append({"subject": path, "reason": "own_folder" if os.path.isdir(path) else "outside_folders"})
     refused += [{"subject": path, "reason": "removed_default"} for path in packages.removed(places)]
-    return {"status": "observed", "engine": engine, "files": files, "settings": settings,
+    return {"status": "observed", "engine": engine, "files": files, "settings": settings, "triggered_by": triggers,
             "refused": sorted(refused, key=lambda row: (row["subject"], row["reason"]))}
 
 

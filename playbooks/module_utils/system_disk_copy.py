@@ -542,9 +542,12 @@ class SystemDiskCopy:
         paths = self.written - set(found)
         for top in self.exact:
             for folder, folders, names in os.walk(self.target + top):
-                inside = {(folder + '/' + name)[len(self.target):] for name in names + folders}
-                paths |= {path for path in inside if path not in found and path not in self.exclude
-                          and self.packages.package_of(path) is None}
+                inside = folder[len(self.target):]
+                # O volume montado dentro da pasta do banco é de outra cópia: nada dele sai daqui.
+                folders[:] = [name for name in folders if inside + '/' + name not in self.exclude
+                              and look(folder + '/' + name).device == look(self.target + top).device]
+                paths |= {path for path in (inside + '/' + name for name in names + folders)
+                          if path not in found and path not in self.exclude and self.packages.package_of(path) is None}
         return sorted(paths, reverse=True)
 
     def require_space(self, found, paths):
