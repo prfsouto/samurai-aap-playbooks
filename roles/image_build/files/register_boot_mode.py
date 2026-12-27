@@ -99,6 +99,7 @@ def register(call, image_id, boot_mode, sleep=time.sleep):
         # Without the usage operation the operating system would run unlicensed.
         if (new.get("BootMode"), new.get("UsageOperation")) != (boot_mode, image.get("UsageOperation")):
             raise BootModeError(f"{new_id} differs from {image_id} in more than the boot mode")
+        _remove(call, "image-id", image_id, sleep)
     except BootModeError as exc:
         # The tag goes in the request: it also finds an image whose registration did not answer.
         try:
@@ -106,7 +107,6 @@ def register(call, image_id, boot_mode, sleep=time.sleep):
         except BootModeError as left:
             raise BootModeError(f"{exc}; {left}") from exc
         raise
-    _remove(call, "image-id", image_id, sleep)
     return new_id
 
 
