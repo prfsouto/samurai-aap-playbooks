@@ -213,6 +213,29 @@ def attributes_of(path):
     return {name: value for name, value in found.items() if name not in NOT_CARRIED}
 
 
+def not_listed(packages, known):
+    """O que está em A e a página não disse: a cópia não leva calada. Vale nas duas passagens, porque A grava entre elas.
+
+    ``packages`` é o coletor da página sobre o disco de A, e ``known`` são os caminhos que a lista conta. ``pending`` são as áreas
+    que o prazo cortou.
+    """
+    look = packages.look
+    # O que a cópia nunca leva, como a condição que segura parados os serviços de A, não é arquivo que faltou na página.
+    packages.look = lambda folder, path, system=False: NOT_KEPT.fullmatch(path) or look(folder, path, system)
+
+    def told(path):
+        """O que está dentro de uma pasta da página foi dito com ela."""
+        while path not in known and path != '/':
+            path = os.path.dirname(path)
+        return path in known
+
+    folders = packages.folders()
+    rows = [packages.measure(path).row() for path in folders if not told(path)]
+    loose = packages.system_files(set(folders))
+    return {'folders': [row for row in rows if row['files'] or row['unread'] or not row['complete']],
+            'system_files': [entry for entry in loose['entries'] if not told(entry['path'])], 'pending': loose['pending']}
+
+
 class SystemDiskCopy:
     """Uma passagem. ``packages`` e ``image`` são o coletor da página, aberto sobre o disco de A e sobre B; ``run`` executa um
     comando em B e devolve código, saída e erro."""
