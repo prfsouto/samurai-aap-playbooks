@@ -117,12 +117,25 @@
           register: campaign_devices
           when: not (samurai_candidate_windows | bool)
 
-        - name: "Keep Windows candidate disks offline before seed"
+        - name: "Match Windows disk bindings to the planned volumes before touching storage"
+          ansible.builtin.assert:
+            that:
+              - data_sync_destination_intents | default([]) | type_debug == 'list'
+              - data_sync_destination_bindings | type_debug == 'list'
+              - data_sync_destination_bindings | length == data_sync_destination_intents | default([]) | length
+            fail_msg: "Windows candidate disk bindings differ from the planned data volumes"
+            quiet: true
+          when: samurai_candidate_windows | bool
+
+        - name: "Verify the Windows candidate and isolate only planned data volumes"
           ansible.windows.win_powershell:
             path: "{{ playbook_dir }}/files/samurai_windows_destination.ps1"
             depth: 8
             parameters:
-              CommandJson: "{{ {'organization_id': organization_id | int, 'provider': samurai_destination_provider, 'instance_id': replacement.instance_id, 'bindings': data_sync_destination_bindings, 'action': 'prepare'} | to_json }}"
+              CommandJson: >-
+                {{ {'organization_id': organization_id | int, 'provider': samurai_destination_provider,
+                    'instance_id': replacement.instance_id, 'bindings': data_sync_destination_bindings,
+                    'action': 'prepare' if data_sync_destination_bindings | length > 0 else 'identity'} | to_json }}
             error_action: stop
           register: campaign_windows_devices
           when: samurai_candidate_windows | bool
@@ -245,7 +258,9 @@
                 parameters:
                   CommandJson: "{{ {'organization_id': organization_id | int, 'provider': samurai_destination_provider, 'instance_id': replacement.instance_id, 'bindings': data_sync_destination_bindings, 'action': 'observe'} | to_json }}"
                 error_action: stop
-              when: samurai_candidate_windows | bool
+              when:
+                - samurai_candidate_windows | bool
+                - data_sync_destination_intents | default([]) | length > 0
 
             - name: "Copy what changed on the system disk since the first pass"
               ansible.builtin.include_role:

@@ -9,9 +9,11 @@ $provider = [string]$command.provider
 $instanceId = [string]$command.instance_id
 $action = [string]$command.action
 $bindings = @($command.bindings)
+$identityOnly = $action -eq 'identity'
 if ($org -le 0 -or $provider -notin @('aws', 'azure') -or
     [string]::IsNullOrWhiteSpace($instanceId) -or
-    $action -notin @('prepare', 'write', 'protect', 'observe') -or $bindings.Count -eq 0) {
+    $action -notin @('identity', 'prepare', 'write', 'protect', 'observe') -or
+    $command.bindings -isnot [array] -or $identityOnly -ne ($bindings.Count -eq 0)) {
     throw 'Candidate disk command lacks governed organization, VM, action or bindings.'
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -58,8 +60,10 @@ if ($action -eq 'prepare') {
         throw 'New candidate disks are not kept offline.'
     }
 }
-$disks = @(Get-Disk)
-$physical = @(Get-CimInstance -ClassName Win32_DiskDrive)
+if (-not $identityOnly) {
+    $disks = @(Get-Disk)
+    $physical = @(Get-CimInstance -ClassName Win32_DiskDrive)
+}
 $seen = @{}
 $observed = @(foreach ($binding in $bindings) {
     $volumeId = [string]$binding.destination_volume_stable_id
@@ -132,4 +136,4 @@ if ($provider -eq 'azure') {
 $Ansible.Result = @{ observation = @{ organization_id = $org; cloud = $cloud;
     host = @{ product_uuid = $hostUuid }; blockdevices = $observed;
     observed_at = [DateTime]::UtcNow.ToString('o') } }
-$Ansible.Changed = $action -ne 'observe'
+$Ansible.Changed = $action -notin @('identity', 'observe')
