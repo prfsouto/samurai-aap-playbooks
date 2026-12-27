@@ -138,6 +138,8 @@
                     value: "{{ base_image_filter }}"
                   - name: SOURCE_AMI_OWNER_ID
                     value: "{{ (packer_vars | default({})).ami_owner_id | default('') }}"
+                  - name: AMI_BOOT_MODE
+                    value: "{{ (packer_vars | default({})).ami_boot_mode | default('') }}"
                   - name: IMAGE_FAMILY_NAME
                     value: "{{ image_family_name | default('') }}"
                   - name: SBOM_SCAN_TARGET

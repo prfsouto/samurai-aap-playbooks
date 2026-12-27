@@ -14,6 +14,8 @@ _KEYS = {
     "schema", "organization_id", "image_version_id", "account_id", "region",
     "image_id", "build_execution_id", "snapshot_ids", "shared_snapshot_ids",
 }
+#: The AMI the snapshots were created for, when the build registered the image again with another boot mode.
+_CREATED_AS = "created_as_image_id"
 _AMI = re.compile(r"ami-[0-9a-f]+")
 _SNAPSHOT = re.compile(r"snap-[0-9a-f]+")
 _ACCOUNT = re.compile(r"[0-9]{12}")
@@ -44,7 +46,7 @@ def manifest_digest(manifest):
 
 
 def check_manifest(manifest, *, digest):
-    _require(isinstance(manifest, dict) and set(manifest) == _KEYS and manifest["schema"] == SCHEMA,
+    _require(isinstance(manifest, dict) and set(manifest) - {_CREATED_AS} == _KEYS and manifest["schema"] == SCHEMA,
              "Image cleanup manifest is missing or unsupported")
     _require(manifest_digest(manifest) == digest, "Image cleanup manifest differs from the approved one")
     _require(all(type(manifest[key]) is int and manifest[key] > 0
@@ -52,7 +54,8 @@ def check_manifest(manifest, *, digest):
              "Image cleanup identity is incomplete")
     _require(isinstance(manifest["account_id"], str) and _ACCOUNT.fullmatch(manifest["account_id"])
              and isinstance(manifest["region"], str) and manifest["region"]
-             and isinstance(manifest["image_id"], str) and _AMI.fullmatch(manifest["image_id"])
+             and all(isinstance(manifest[key], str) and _AMI.fullmatch(manifest[key])
+                     for key in ("image_id", _CREATED_AS) if key in manifest)
              and isinstance(manifest["build_execution_id"], str) and manifest["build_execution_id"],
              "Image cleanup target is invalid")
     exclusive, shared = manifest["snapshot_ids"], manifest["shared_snapshot_ids"]
@@ -111,6 +114,7 @@ def _verify_image(ec2, row, manifest):
         "ManagedBy": "samurai-image-factory",
         "SamuraiExecutionId": manifest["build_execution_id"],
         "SamuraiOrganizationId": str(manifest["organization_id"]),
+        **({"SamuraiCreatedAs": manifest[_CREATED_AS]} if _CREATED_AS in manifest else {}),
     }
     _require(all(tags.get(key) == value for key, value in expected.items()),
              "The image does not carry the origin tags of the approved build")
@@ -134,10 +138,10 @@ def _verify_image(ec2, row, manifest):
 
 
 def _verify_snapshot(ec2, row, snapshot_id, manifest):
-    image_id = manifest["image_id"]
+    image_id, created_as = manifest["image_id"], manifest.get(_CREATED_AS, manifest["image_id"])
     # The snapshot carries no origin tag; after the image is gone, only this AWS description names it.
     _require(row.get("SnapshotId") == snapshot_id and row.get("OwnerId") == manifest["account_id"]
-             and re.fullmatch(rf"Created by CreateImage\(i-[0-9a-f]+\) for {image_id}", row.get("Description") or ""),
+             and re.fullmatch(rf"Created by CreateImage\(i-[0-9a-f]+\) for {created_as}", row.get("Description") or ""),
              f"Snapshot {snapshot_id} was not created for the approved image")
     _require(not _other_images(ec2, snapshot_id, image_id),
              f"Snapshot {snapshot_id} is now used by another image")
