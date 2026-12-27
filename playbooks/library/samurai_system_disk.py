@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.consistency_services import Services, ServicesRejected
-from ansible.module_utils.system_disk_copy import WORK, CopyRefused, SystemDiskCopy
+from ansible.module_utils.system_disk_copy import WORK, CopyRefused, SystemDiskCopy, not_listed
 
 NEW_MOUNTS = 0x00020000
 #: O volume acabou de ser anexado: as partições aparecem logo depois.
@@ -25,7 +25,7 @@ GROUP = 'samurai_source_%d' % os.getpid()
 MOUNTABLE = frozenset(('xfs', 'ext4', 'ext3', 'ext2'))
 RPM_FOLDERS = ('/usr/lib/sysimage/rpm', '/var/lib/rpm')
 RPM_FILES = ('rpmdb.sqlite', 'Packages', 'Packages.db')
-#: A medida do que a página não listou lê o disco que ainda vem da foto, com A gravando: sem pressa.
+#: A medida do que a página não listou lê o disco que ainda vem da foto: o prazo da coleta não bastaria.
 MEASURE_SECONDS = 300
 
 
@@ -255,21 +255,6 @@ class Packages:
         return self.of_image
 
 
-def not_listed(packages, known):
-    """O que apareceu em A depois da coleta: a página não mostrou, e a cópia não leva calada."""
-    def told(path):
-        """O que está dentro de uma pasta da página foi dito com ela."""
-        while path not in known and path != '/':
-            path = os.path.dirname(path)
-        return path in known
-
-    folders = packages.folders()
-    rows = [packages.measure(path).row() for path in folders if not told(path)]
-    loose = packages.system_files(set(folders))['entries']
-    return {'folders': [row for row in rows if row['files'] or row['unread']],
-            'system_files': [entry for entry in loose if not told(entry['path'])]}
-
-
 def main():
     text = dict(type='str', required=True)
     module = AnsibleModule(argument_spec=dict(
@@ -304,8 +289,7 @@ def main():
                 back = [unit for unit in quiet if unit in module.params['resume']]
             finally:
                 services.each('start', back)
-            if stage == 'seed':
-                result['not_listed'] = not_listed(packages, set(plan['known']))
+            result['not_listed'] = not_listed(packages, set(plan['known']))
         result.update(seconds=round(time.monotonic() - started), measured_at=datetime.now(timezone.utc).isoformat())
         module.exit_json(changed=result['files_copied'] > 0, copy=result)
     except CopyRefused as error:
