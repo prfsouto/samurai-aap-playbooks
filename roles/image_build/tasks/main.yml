@@ -641,6 +641,50 @@
         )
       tags: [image_build, build]
 
+    # O CreateImage herda o modo de ligar da imagem oficial, e a AWS só troca o modo no registro.
+    - name: "[image_build] Register the image again with the approved boot mode"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ role_path }}/files/register_boot_mode.py"
+          - --aws-cli
+          - "{{ image_build_aws_cli_binary }}"
+          - --region
+          - "{{ image_build_primary_artifact_region }}"
+          - --image-id
+          - "{{ image_build_primary_artifact_image_ref }}"
+          - --boot-mode
+          - "{{ image_build_approved_packer_vars.ami_boot_mode }}"
+      register: image_build_boot_mode_run
+      failed_when: false
+      changed_when: image_build_boot_mode_run.rc == 0
+      when:
+        - image_build_cloud_provider == 'aws'
+        - image_build_failure_stage is not defined
+        - (image_build_approved_packer_vars | default({})).ami_boot_mode is defined
+      tags: [image_build, build]
+
+    - name: "[image_build] Mark boot mode registration failure"
+      ansible.builtin.set_fact:
+        image_build_failure_stage: boot_mode
+        image_build_failure_message: >-
+          the image could not be registered with boot mode
+          {{ image_build_approved_packer_vars.ami_boot_mode }}:
+          {{ image_build_boot_mode_run.stderr | default('') | trim }}
+      when:
+        - image_build_failure_stage is not defined
+        - image_build_boot_mode_run.rc is defined
+        - image_build_boot_mode_run.rc != 0
+      tags: [image_build, build]
+
+    - name: "[image_build] Continue with the image that has the approved boot mode"
+      ansible.builtin.set_fact:
+        image_build_primary_artifact_image_ref: "{{ (image_build_boot_mode_run.stdout | from_json).image_id }}"
+      when:
+        - image_build_failure_stage is not defined
+        - image_build_boot_mode_run.rc is defined
+      tags: [image_build, build]
+
     - name: "[image_build] Verify the Packer Gallery artifact with Azure ARM"
       ansible.builtin.command:
         argv:
@@ -703,7 +747,7 @@
       failed_when: false
       when:
         - image_build_cloud_provider == 'aws'
-        - (image_build_failure_stage | default('')) in ['packer_init', 'packer_validate', 'packer_build', 'artifact_parse']
+        - (image_build_failure_stage | default('')) in ['packer_init', 'packer_validate', 'packer_build', 'artifact_parse', 'boot_mode']
       changed_when: (image_build_failure_log_upload.rc | default(1)) == 0
       tags: [image_build, build, evidence]
 
@@ -1415,6 +1459,7 @@
                'state': image_build_described.State,
                'owner_id': image_build_described.OwnerId,
                'region': image_build_region,
+               'boot_mode': image_build_described.BootMode | default(''),
                'execution_tag_verified': true,
              } }}
 
