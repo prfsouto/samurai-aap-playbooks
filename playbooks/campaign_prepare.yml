@@ -130,8 +130,10 @@
         - name: "Bind provider identities to observed devices"
           ansible.builtin.set_fact:
             campaign_destination_observation: "{{ campaign_windows_devices.result.observation if samurai_candidate_windows | bool else campaign_devices.observation }}"
+            # Sem disco de dados no plano não há destino para ligar; com disco no plano, a lista vazia continua recusada.
             data_sync_destination_bindings: >-
-              {{ data_sync_destination_bindings | samurai_observe_destinations(campaign_windows_devices.result.observation if samurai_candidate_windows | bool else campaign_devices.observation, replacement.instance_id, samurai_destination_provider) }}
+              {{ data_sync_destination_bindings | samurai_observe_destinations(campaign_windows_devices.result.observation if samurai_candidate_windows | bool else campaign_devices.observation, replacement.instance_id, samurai_destination_provider)
+                 if data_sync_destination_intents | default([]) | length > 0 else [] }}
 
         - name: "Publish provisioning and destination observations"
           ansible.builtin.include_tasks: tasks/campaign_publish_member.yml

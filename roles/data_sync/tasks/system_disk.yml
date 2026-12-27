@@ -46,6 +46,7 @@
       poll: 5
       register: data_sync_system_copy
 
+    # Com ponto, `copy` seria o método que todo dicionário tem, e não o resultado do módulo.
     - name: "[data_sync] Publish the result of the system disk copy"
       register: campaign_volume_publication
       ansible.builtin.set_stats:
@@ -56,14 +57,14 @@
               source_volume_stable_id: "{{ campaign_system_disk.source_volume_stable_id }}"
               stage: "{{ campaign_system_disk.stage }}"
               succeeded: true
-              bytes_copied: "{{ data_sync_system_copy.copy.bytes_copied | int }}"
-              source_digest: "{{ data_sync_system_copy.copy.source_digest }}"
-              source_digest_algorithm: "{{ data_sync_system_copy.copy.digest_algorithm }}"
-              source_digest_measured_at: "{{ data_sync_system_copy.copy.measured_at }}"
-              destination_digest: "{{ data_sync_system_copy.copy.destination_digest }}"
-              destination_digest_algorithm: "{{ data_sync_system_copy.copy.digest_algorithm }}"
-              destination_digest_measured_at: "{{ data_sync_system_copy.copy.measured_at }}"
-              system_disk: "{{ data_sync_system_copy.copy }}"
+              bytes_copied: "{{ data_sync_system_copy['copy'].bytes_copied | int }}"
+              source_digest: "{{ data_sync_system_copy['copy'].source_digest }}"
+              source_digest_algorithm: "{{ data_sync_system_copy['copy'].digest_algorithm }}"
+              source_digest_measured_at: "{{ data_sync_system_copy['copy'].measured_at }}"
+              destination_digest: "{{ data_sync_system_copy['copy'].destination_digest }}"
+              destination_digest_algorithm: "{{ data_sync_system_copy['copy'].digest_algorithm }}"
+              destination_digest_measured_at: "{{ data_sync_system_copy['copy'].measured_at }}"
+              system_disk: "{{ data_sync_system_copy['copy'] }}"
 
     - name: "[data_sync] Retain the result for the current campaign member"
       ansible.builtin.set_fact:
@@ -74,10 +75,10 @@
     # A primeira passagem se repete na segunda: só a última exige os dois lados iguais.
     - name: "[data_sync] Require the same files on both servers after the last pass"
       ansible.builtin.assert:
-        that: data_sync_system_copy.copy.different | length == 0
+        that: data_sync_system_copy['copy'].different | length == 0
         fail_msg: >-
           Files of the source system disk arrived different on the new server:
-          {{ data_sync_system_copy.copy.different | join(', ') }}
+          {{ data_sync_system_copy['copy'].different | join(', ') }}
         quiet: true
       when: campaign_system_disk.stage == 'final'
   always:
