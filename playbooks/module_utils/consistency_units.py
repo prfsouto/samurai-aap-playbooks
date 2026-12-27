@@ -54,8 +54,13 @@ def engine_of(unit):
 
 
 def safe_mount(mount):
-    return (isinstance(mount, str) and 0 < len(mount) <= 255 and mount.startswith('/') and mount != '/'
+    return (isinstance(mount, str) and 0 < len(mount) <= 255 and mount.startswith('/')
             and '..' not in mount.split('/') and not any(ord(c) < 32 or ord(c) == 127 for c in mount))
+
+
+def volume_name(mount):
+    """O banco pode guardar o estado no disco do sistema, que a cópia dos arquivos já trouxe."""
+    return 'system disk' if mount == '/' else 'data volume'
 
 
 def validate_units(units):
@@ -157,7 +162,7 @@ def start_units(units, ports, journal):
     for entry in units:
         for mount in entry['mount_points']:
             if ports.mount_state(mount) != 'writable':
-                raise UnitRejected(f"{entry['unit']}: data volume {mount} is not writable yet; "
+                raise UnitRejected(f"{entry['unit']}: {volume_name(mount)} {mount} is not writable yet; "
                                    'the unit waits for the volume')
     rows = []
     for entry in units:
@@ -334,8 +339,9 @@ def prove_units(units, ports, source_settings=None, target_units=None):
         if source and placement and placement['status'] == 'not measured' and proof['status'] == 'verified':
             proof = {'status': 'unmeasured', 'reason': placement['reason']}
         # Volume sem escrita é falha mesmo quando o banco não pôde ser consultado.
-        if any(v['status'] != 'verified' for v in volumes) and proof['status'] != 'failed':
-            proof = {'status': 'failed', 'reason': 'the data volume is not writable'}
+        closed = [v['mount'] for v in volumes if v['status'] != 'verified']
+        if closed and proof['status'] != 'failed':
+            proof = {'status': 'failed', 'reason': f'the {volume_name(closed[0])} is not writable'}
         enabled = None
         if proof['status'] in ('verified', 'unmeasured') and entry['enablement'] == 'enabled':
             # Depois da prova: a origem tinha a unidade habilitada, então ela volta habilitada em B (reboot).
