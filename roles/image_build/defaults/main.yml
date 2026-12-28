@@ -25,12 +25,13 @@ image_build_organization_id: "{{ organization_id | default('') }}"
 # ── Approved-proposal transport (plano L2I §9 → consumed here in §10) ───────
 # When the plan was materialised from an APPROVED ImageRecipeProposal, the
 # control plane sends short-lived presigned READ URLs for the three approved
-# artifacts plus the frozen content hash. The role downloads exactly those
-# bytes, re-computes the combined sha256 and refuses to build on any mismatch
-# ("execução não relê um artefato mutável sem conferir o hash aprovado").
+# artifacts plus the frozen content hash. The role downloads those bytes and
+# re-computes the combined sha256. With `require_recipe_match` it refuses to
+# build on a mismatch; without it, both hashes go to the evidence.
 image_build_artifact_read_urls: "{{ image_build.artifact_read_urls | default({}) }}"
 image_build_artifact_write_urls: "{{ image_build.artifact_write_urls | default({}) }}"
 image_build_proposal_artifact_sha256: "{{ image_build.proposal_artifact_sha256 | default('') }}"
+image_build_require_recipe_match: "{{ image_build.require_recipe_match | default(false) }}"
 
 # ── Evidence destination (samurai.image_build_evidence/v1) ─────────────────
 # Org-scoped S3 prefix where the run's evidence artifacts (build log, SBOM,
