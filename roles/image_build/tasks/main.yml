@@ -253,6 +253,15 @@
       register: image_build_recipe_hash
       changed_when: false
 
+    - name: "[image_build] Refuse a recipe that differs from the approved hash"
+      ansible.builtin.assert:
+        that:
+          - image_build_recipe_hash.stdout | trim == image_build_proposal_artifact_sha256
+        fail_msg: >-
+          The downloaded recipe does not match the approved sha256. Packer did
+          not run and no image was created.
+      when: image_build_require_recipe_match | bool
+
     - name: "[image_build] Load the approved Packer variables"
       ansible.builtin.include_vars:
         file: "{{ image_build_run_dir }}/variables.json"
