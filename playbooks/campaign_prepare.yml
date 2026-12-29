@@ -224,7 +224,6 @@
             file: tasks/campaign_configuration_read.yml
             apply:
               delegate_to: localhost
-          when: not (samurai_candidate_windows | bool)
 
         - name: "Open and perform final delta"
           when: campaign_copies | bool

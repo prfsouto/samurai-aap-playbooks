@@ -1,8 +1,8 @@
 ---
-- name: Require a Linux candidate and the reserved member before reading the configuration files
+- name: Require the reserved member before reading the configuration files
   ansible.builtin.assert:
     that:
-      - not (samurai_candidate_windows | bool)
+      - samurai_candidate_windows is boolean
       - samurai_engine_callback_auth is sameas true
       - samurai_engine_base_url is match('^https://')
       - replacement.source_instance_id == samurai_source_instance_id
@@ -16,7 +16,7 @@
   vars:
     data_continuity_callback_operation: read-configuration
 
-# A resposta traz o conteúdo dos arquivos próprios de A. Fica só na memória da execução e é descartada na aplicação.
+# O motor registra o resultado por tentativa, inclusive quando não há arquivos a transferir.
 - name: Read the approved configuration files of the source through the authorized callback
   ansible.builtin.uri:
     url: "{{ samurai_engine_base_url | regex_replace('/$', '') }}/campaign-executions/{{ samurai_campaign_server_execution_id }}/data-continuity/read-configuration"
@@ -41,7 +41,23 @@
     msg: "{{ (campaign_configuration_source.json | default({}, true)).detail | default('Configuration is unavailable on the source') }}"
   when: campaign_configuration_source.status | int == 409
 
+- name: Confirm the Windows attempt has no Linux configuration to apply
+  ansible.builtin.assert:
+    that:
+      - campaign_configuration_source.status | int == 200
+      - campaign_configuration_source.json is mapping
+      - campaign_configuration_source.json.schema == 'samurai.configuration_files/v1'
+      - campaign_configuration_source.json.organization_id is integer
+      - campaign_configuration_source.json.organization_id == organization_id | int
+      - campaign_configuration_source.json.execution_id == samurai_execution_id
+      - campaign_configuration_source.json.files == []
+      - campaign_configuration_source.json.active_units == []
+    fail_msg: "The authorized configuration record is incomplete or requires Linux configuration on a Windows candidate."
+    quiet: true
+  when: samurai_candidate_windows | bool
+
 - name: Keep the configuration record in memory only for the apply step
   ansible.builtin.set_fact:
     campaign_configuration_record: "{{ campaign_configuration_source.json }}"
   no_log: true
+  when: not (samurai_candidate_windows | bool)
