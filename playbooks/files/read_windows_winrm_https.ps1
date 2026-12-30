@@ -88,10 +88,10 @@ function Read-SamuraiWinRMFirewall {
     if ($allowed.Count -gt 1) { throw 'Ambiguous WinRM firewall rules' }
     $relevant = if ($allowed.Count) { $allowed[0].Profiles } else { $names }
     foreach ($profile in $profiles) {
-        if ($profile.Name -notin $relevant) { continue }
         if ($profile.Enabled -ne 'True' -or $profile.DefaultInboundAction -notin @('Block','NotConfigured') -or
-            $profile.AllowInboundRules -notin @('True','NotConfigured') -or
-            $profile.AllowLocalFirewallRules -notin @('True','NotConfigured') -or
+            ($profile.Name -in $relevant -and (
+                $profile.AllowInboundRules -notin @('True','NotConfigured') -or
+                $profile.AllowLocalFirewallRules -notin @('True','NotConfigured'))) -or
             ($profile.DisabledInterfaceAliases -and [string]$profile.DisabledInterfaceAliases -ne 'NotConfigured')) {
             throw 'Windows Firewall profile cannot reproduce the local rule'
         }
