@@ -18,16 +18,17 @@ def require(ok):
         raise ValueError("Windows HTTPS identity or firewall differs")
 
 
+_PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
 def private(address):
-    return (address.version == 4 and address.is_private and not address.is_loopback
-            and not address.is_link_local and not address.is_reserved and not address.is_unspecified
-            and not address.is_multicast)
+    return address.version == 4 and any(address in block for block in _PRIVATE)
 
 
 def readers(values):
     require(isinstance(values, list) and values and all(isinstance(v, str) for v in values))
     networks = [ipaddress.ip_network(v, strict=True) for v in values]
-    require(all(private(n.network_address) and private(n.broadcast_address) for n in networks))
+    require(all(n.version == 4 and any(n.subnet_of(block) for block in _PRIVATE) for n in networks))
     return sorted(str(n) for n in ipaddress.collapse_addresses(networks))
 
 

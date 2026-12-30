@@ -31,7 +31,7 @@
         argv: ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/files/verify_windows_winrm_https.py"]
         stdin: >-
           {{ {'guest': inventory_collect_winrm_guest.result,
-              'address': hostvars[inventory_hostname].ansible_host,
+              'address': target_host,
               'enrolled_fingerprint': hostvars[inventory_hostname].ansible_samurai_winrm_fingerprint} | to_json }}
       delegate_to: localhost
       register: inventory_collect_winrm_tls
