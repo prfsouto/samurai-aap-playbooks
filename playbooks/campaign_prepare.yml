@@ -219,11 +219,28 @@
               delegate_to: localhost
           when: samurai_file_tree is defined
 
+        - name: Refuse an injected Windows controller response
+          ansible.builtin.assert:
+            that:
+              - campaign_configuration_source is undefined
+              - campaign_winrm_https_receipt is undefined
+              - winrm_record is undefined
+            quiet: true
+          when: samurai_candidate_windows | bool
+
         - name: "Read the approved configuration files before opening final delta"
           ansible.builtin.include_tasks:
             file: tasks/campaign_configuration_read.yml
             apply:
               delegate_to: localhost
+
+        - name: Preserve the HTTPS management endpoint measured on the approved source
+          ansible.builtin.include_tasks: tasks/campaign_winrm_https.yml
+          vars:
+            winrm_record: "{{ campaign_configuration_source.json.winrm_https }}"
+          when:
+            - samurai_candidate_windows | bool
+            - campaign_configuration_source.json.winrm_https is defined
 
         - name: "Open and perform final delta"
           when: campaign_copies | bool
