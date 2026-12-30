@@ -55,6 +55,20 @@
       provider={{ image_build_provider }}).
   tags: [image_build]
 
+- name: "[image_build] Reserve the factory evidence variables before building"
+  ansible.builtin.assert:
+    that:
+      - image_build_factory_capture is undefined
+      - image_build_factory_query is undefined
+      - image_build_factory_images is undefined
+      - image_build_factory_image is undefined
+      - image_build_factory_schema is undefined
+      - image_build_factory_source is undefined
+    quiet: true
+    fail_msg: "Factory evidence must come from the build. Remove reserved launch variables."
+  when: image_build_provider == 'packer'
+  tags: [always]
+
 - name: "[image_build] Verify Azure authority came from the AAP credential"
   ansible.builtin.assert:
     that:
