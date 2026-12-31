@@ -55,6 +55,20 @@
       provider={{ image_build_provider }}).
   tags: [image_build]
 
+- name: "[image_build] Reserve the factory evidence variables before building"
+  ansible.builtin.assert:
+    that:
+      - image_build_factory_capture is undefined
+      - image_build_factory_query is undefined
+      - image_build_factory_images is undefined
+      - image_build_factory_image is undefined
+      - image_build_factory_schema is undefined
+      - image_build_factory_source is undefined
+    quiet: true
+    fail_msg: "Factory evidence must come from the build. Remove reserved launch variables."
+  when: image_build_provider == 'packer'
+  tags: [always]
+
 - name: "[image_build] Verify Azure authority came from the AAP credential"
   ansible.builtin.assert:
     that:
@@ -949,6 +963,7 @@
         that:
           - image_build_platform_json.schema | default('') == 'samurai.platform_packages/v1'
           - image_build_platform_json.platform_id | default('') == 'windows_server'
+          - image_build_platform_json.factory_features is not defined
           - image_build_platform_json.packages is sequence
           - image_build_platform_json.packages is not string
           - image_build_platform_json.packages is not mapping
@@ -1318,6 +1333,79 @@
         mode: "0644"
   tags: [image_build, describe]
 
+- name: "[image_build] Bind the pre-install feature capture to the official Windows source"
+  when:
+    - image_build_provider == 'packer'
+    - "'windows-factory-features.json' in (image_build_source_template.content | default('') | b64decode)"
+  vars:
+    image_build_factory_schema: "samurai.windows_factory_features/v1"
+    image_build_factory_images: "{{ (image_build_factory_query.stdout | from_json).Images }}"
+    image_build_factory_image: "{{ image_build_factory_images | first }}"
+  block:
+    - name: "[image_build] Read the original observation outside the installed image archive"
+      ansible.builtin.set_fact:
+        image_build_factory_capture: "{{ lookup('ansible.builtin.file', image_build_sbom_export_dir ~ '/windows-factory-features.json') | from_json }}"
+
+    - name: "[image_build] Require the Windows feature catalog collected before installation"
+      ansible.builtin.assert:
+        that:
+          - image_build_platform_inventory_generated | default(false)
+          - image_build_cloud_provider == 'aws'
+          - image_build_described.SourceImageRegion == image_build_region
+          - image_build_described.SourceImageId is match('^ami-([0-9a-f]{8}|[0-9a-f]{17})$')
+          - image_build_factory_capture.catalog_count is integer and image_build_factory_capture.catalog_count > 0
+          - image_build_factory_capture.installed is sequence and image_build_factory_capture.installed is not string
+          - image_build_factory_capture.installed is not mapping
+          - image_build_factory_capture.installed | length <= image_build_factory_capture.catalog_count
+          - image_build_factory_capture.installed | select('string') | select('match', '^[A-Za-z0-9][A-Za-z0-9_.-]*$') | unique | length == image_build_factory_capture.installed | length
+        fail_msg: "Missing or invalid Windows factory feature capture."
+
+    - name: "[image_build] Confirm the publisher of the actual Windows source AMI"
+      ansible.builtin.command:
+        argv:
+          - "{{ image_build_aws_cli_binary }}"
+          - ec2
+          - describe-images
+          - --region
+          - "{{ image_build_region }}"
+          - --image-ids
+          - "{{ image_build_described.SourceImageId }}"
+          - --owners
+          - "{{ image_build_packer_vars.ami_owner_id }}"
+          - --filters
+          - "Name=name,Values={{ image_build_packer_vars.base_image_filter }}"
+          - --output
+          - json
+      register: image_build_factory_query
+      changed_when: false
+
+    - name: "[image_build] Require a single Windows image from the approved publisher"
+      ansible.builtin.assert:
+        that:
+          - image_build_factory_images | length == 1
+          - image_build_factory_image.ImageId == image_build_described.SourceImageId
+          - image_build_factory_image.OwnerId == image_build_packer_vars.ami_owner_id
+          - image_build_factory_image.Platform == 'windows'
+          - image_build_factory_image.State == 'available'
+
+    - name: "[image_build] Add the separate factory measurement to the inventory before hashing"
+      ansible.builtin.copy:
+        dest: "{{ image_build_run_dir }}/platform-inventory.json"
+        mode: "0600"
+        content: >-
+          {{ image_build_platform_json | combine({'factory_features': {
+             'schema': image_build_factory_schema, 'organization_id': image_build_organization_id | int,
+             'execution_plan_id': samurai_execution_id | int, 'image_id': image_ref,
+             'source_image_id': image_build_factory_image.ImageId, 'source_name': image_build_factory_image.Name,
+             'owner': image_build_factory_image.OwnerId, 'region': image_build_region,
+             'template_sha256': template_hash, 'installed': image_build_factory_capture.installed | sort
+          }}) | to_nice_json }}
+
+    - name: "[image_build] Record that the inventory includes an authenticated factory capture"
+      ansible.builtin.set_fact:
+        image_build_factory_source: "{{ image_build_factory_schema }}"
+  tags: [image_build, evidence]
+
 # Scriptlets dos pacotes que saíram do rpmdb no build (família RPM): o guest
 # devolve os scriptlets medidos antes do Ansible e o histórico do dnf; aqui o
 # classificador da sonda de B (inventory_collect) diz, por NEVRA que saiu, se foi
@@ -1479,6 +1567,7 @@
           uri: "s3://{{ image_build_evidence_s3_bucket }}/{{ image_build_evidence_s3_prefix }}/platform-inventory.json"
           sha256: "{{ image_build_evidence_sha256['platform-inventory.json'] }}"
           package_count: "{{ image_build_platform_json.packages | length }}"
+          source: "{{ image_build_factory_source | default(omit) }}"
 
     - name: "[image_build] Reference the removed-package scriptlets"
       when: image_build_removed_scriptlets_generated | default(false)
