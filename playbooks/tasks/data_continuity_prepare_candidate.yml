@@ -34,14 +34,78 @@
     ansible_shell_type: "{{ 'powershell' if samurai_candidate_windows | bool else 'sh' }}"
     ansible_ssh_private_key_file: "{{ data_continuity_candidate_key_file | default(omit, true) }}"
 
-# Windows: o ping do wait_for_connection roda pelo PowerShell, sem Python.
-- name: "Wait for Windows candidate access"
-  ansible.builtin.wait_for_connection:
-    connect_timeout: 10
-    sleep: 5
-    timeout: 600
-  delegate_to: "{{ replacement.hostname }}"
+- name: "Check Windows candidate access within one deadline"
   when: samurai_candidate_windows | bool
+  vars:
+    windows_access_remaining: "{{ windows_access_deadline - (now().timestamp() | int) }}"
+  block:
+    - name: "Start the Windows candidate access deadline"
+      ansible.builtin.set_fact:
+        windows_access_deadline: "{{ (now().timestamp() | int) + 600 }}"
+
+    - name: "Wait for the Windows candidate OpenSSH banner"
+      ansible.builtin.wait_for:
+        host: "{{ data_continuity_candidate_address }}"
+        port: "{{ hostvars[replacement.hostname].ansible_port | default(22) | int }}"
+        search_regex: '^SSH-2\.0-OpenSSH'
+        connect_timeout: 5
+        sleep: 2
+        timeout: "{{ [1, [20, windows_access_remaining] | min] | max }}"
+      delegate_to: localhost
+      timeout: "{{ [1, [25, windows_access_remaining] | min] | max }}"
+      register: windows_candidate_banner
+      ignore_errors: true
+      loop: "{{ range(1, 31) | list if samurai_candidate_windows | bool else [] }}"
+      loop_control:
+        loop_var: banner_attempt
+        label: "OpenSSH attempt {{ banner_attempt }}"
+        break_when: >-
+          windows_candidate_banner.state | default('') == 'started' or windows_access_remaining <= 0
+      when: windows_access_remaining > 0
+
+    - name: "Refuse a Windows candidate without the OpenSSH banner"
+      ansible.builtin.assert:
+        that:
+          - windows_access_remaining > 0
+          - (windows_candidate_banner.results | last).state | default('') == 'started'
+        fail_msg: "The Windows candidate did not return the OpenSSH banner within the access window."
+        quiet: true
+
+    # O raw lê o SO sem enviar um módulo pelo stdin do SSH durante o primeiro boot.
+    - name: "Read the Windows candidate platform over authenticated SSH"
+      ansible.builtin.raw: '[System.Environment]::OSVersion.Platform.ToString()'
+      delegate_to: "{{ replacement.hostname }}"
+      timeout: "{{ [1, [15, windows_access_remaining] | min] | max }}"
+      register: windows_candidate_read
+      changed_when: false
+      ignore_unreachable: true
+      ignore_errors: true
+      no_log: true
+      loop: "{{ range(1, 121) | list if samurai_candidate_windows | bool else [] }}"
+      loop_control:
+        loop_var: read_attempt
+        label: "PowerShell attempt {{ read_attempt }}"
+        pause: 5
+        break_when: >-
+          (windows_candidate_read.rc | default(1) == 0 and
+           windows_candidate_read.stdout | default('') | trim == 'Win32NT') or windows_access_remaining <= 5
+      when: windows_access_remaining > 0
+
+    - name: "Require a Windows platform reading before candidate preparation"
+      vars:
+        last_read: "{{ windows_candidate_read.results | last }}"
+      ansible.builtin.assert:
+        that:
+          - windows_access_remaining > 0
+          - last_read is succeeded and last_read is reachable and last_read is not skipped
+          - last_read.rc | default(1) == 0
+          - last_read.stdout | default('') | trim == 'Win32NT'
+        fail_msg: >-
+          Windows candidate access was not confirmed after {{ windows_candidate_read.results | length }}
+          PowerShell attempts. Last result was
+          {{ 'timeout' if last_read.timedout is defined else
+             'SSH unavailable' if last_read is unreachable else 'no valid Windows platform reading' }}.
+        quiet: true
 
 # Linux: o ping do wait_for_connection exige Python no alvo, que a Golden RHEL 8 não tem.
 # A porta 22 e um raw de teste provam o acesso sem depender de interpretador.
