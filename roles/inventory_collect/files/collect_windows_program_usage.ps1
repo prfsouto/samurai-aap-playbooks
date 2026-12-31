@@ -95,10 +95,11 @@ function Get-ProgramUsage {
         Read-UsageSource $coverage[$view] { Get-ProgramRegistrations $view } {
             param($entry)
             $directory = Get-LocalPath $entry.Location
+            $publisher = if ($entry.Publisher) { Get-UsageDigest $entry.Publisher } else { $null }
             $program = [ordered]@{
                 id = Get-UsageDigest ($entry.Name + [char]0 + $entry.Version + [char]0 + $arch)
                 registration = Get-UsageDigest ($arch + [char]0 + $entry.Key)
-                publisher = if ($entry.Publisher) { Get-UsageDigest $entry.Publisher }
+                publisher = $publisher
                 arch = $arch
                 location_known = [bool]$directory
                 processes = @(); services = @(); tasks = @(); required_by = @()

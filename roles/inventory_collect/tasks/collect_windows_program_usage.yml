@@ -4,6 +4,11 @@
     - name: "[inventory_collect] Verify the Windows program collector and target"
       ansible.builtin.assert:
         that:
+          - inventory_collect_windows_program_raw is undefined
+          - inventory_collect_windows_usage is undefined
+          - _usage is undefined
+          - _missing is undefined
+          - _unavailable is undefined
           - windows_program_usage_request.organization_id == (inventory_collect_organization_id | int)
           - windows_program_usage_request.samurai_execution_id == samurai_execution_id
           - windows_program_usage_request.target_host == inventory_collect_target_host
