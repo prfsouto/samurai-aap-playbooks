@@ -1,0 +1,129 @@
+---
+- name: Verify the IIS record belongs to this authorized replacement
+  ansible.builtin.assert:
+    that:
+      - samurai_candidate_windows is sameas true
+      - samurai_destination_provider == 'aws'
+      - samurai_commit_barrier_passed is sameas false
+      - campaign_iis_record.schema == 'samurai.windows_iis_replacement/v1'
+      - campaign_iis_record.organization_id == organization_id | int
+      - campaign_iis_record.execution_id == samurai_execution_id
+      - campaign_iis_record.candidate_instance_id == replacement.instance_id
+      - campaign_iis_record.source_instance_id == samurai_source_instance_id
+      - replacement.instance_id != samurai_source_instance_id
+      - campaign_iis_record.configuration.schema_version == 'samurai.windows_iis_configuration/v1'
+      - campaign_iis_record.configuration.sites | length > 0
+      - campaign_iis_record.volumes | type_debug == 'list'
+      - campaign_windows_devices.result.observation.cloud.instance_id == replacement.instance_id
+      - campaign_windows_devices.result.observation.organization_id == organization_id | int
+    quiet: true
+    fail_msg: "IIS configuration is not bound to this Windows candidate"
+
+- name: Require a verified full final copy for every IIS drive
+  vars:
+    final_results: >-
+      {{ campaign_data_sync_volume_results | default([])
+         | selectattr('stage', 'equalto', 'final')
+         | selectattr('source_volume_stable_id', 'equalto', item.source_volume_stable_id) | list }}
+    bindings: >-
+      {{ data_sync_destination_bindings
+         | selectattr('source_volume_stable_id', 'equalto', item.source_volume_stable_id)
+         | selectattr('destination_volume_stable_id', 'equalto', item.destination_volume_stable_id)
+         | selectattr('candidate_instance_id', 'equalto', replacement.instance_id) | list }}
+  ansible.builtin.assert:
+    that:
+      - campaign_iis_record.plan.member_id == samurai_campaign_server_execution_id | int
+      - campaign_iis_record.plan.id == data_sync_plan_id | int
+      - campaign_iis_record.plan.revision == data_sync_plan_revision | int
+      - campaign_iis_record.plan.digest == samurai_data_replication_plan_digest
+      - campaign_data_sync_final_generation | int > 1
+      - campaign_iis_record.volumes | length == data_sync_items | length
+      - item.access.disk_read_only is sameas true
+      - item.access.disk_offline is sameas false
+      - item.access.partition_read_only is boolean
+      - bindings | length == 1
+      - final_results | length == 1
+      - final_results[0].succeeded is sameas true
+      - final_results[0].replication_execution_id == (data_sync_items | selectattr('source_volume_stable_id', 'equalto', item.source_volume_stable_id) | map(attribute='replication_execution_id') | first)
+      - final_results[0].source_digest_algorithm in ['blake3', 'sha256']
+      - final_results[0].source_digest is match('^[a-fA-F0-9]{64}$')
+      - final_results[0].source_digest == final_results[0].destination_digest
+      - final_results[0].source_digest_algorithm == final_results[0].destination_digest_algorithm
+      - final_results[0].source_verified_bytes | int == item.size_bytes | int
+      - final_results[0].destination_verified_bytes | int == item.size_bytes | int
+    quiet: true
+    fail_msg: "IIS data drive has no verified final copy for this candidate"
+  loop: "{{ campaign_iis_record.volumes }}"
+
+- name: Mount only the verified IIS volumes read-only and apply the approved sites on B
+  ansible.windows.win_powershell:
+    script: |
+      param([Parameter(Mandatory=$true)][string]$CommandJson)
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/read_windows_iis_firewall.ps1') }}
+      & {
+        {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_iis.ps1') }}
+      } -CommandJson $CommandJson
+    parameters:
+      CommandJson: >-
+        {{ {'record': campaign_iis_record, 'instance_id': replacement.instance_id,
+            'organization_id': organization_id | int, 'attempt_id': samurai_execution_id} | to_json }}
+    depth: 6
+    error_action: stop
+  register: campaign_iis_apply
+  no_log: true
+
+- name: Stop when an IIS dependency is unavailable on B
+  ansible.builtin.fail:
+    msg: "{{ campaign_iis_apply.result.failure }}"
+  when: campaign_iis_apply.result.failure is defined
+
+- name: Reread IIS configuration independently from the Windows candidate
+  ansible.windows.win_powershell:
+    error_action: stop
+    script: |
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/read_windows_iis_firewall.ps1') }}
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/collect_windows_iis_function.ps1') }}
+  register: campaign_iis_read
+  changed_when: false
+  no_log: true
+
+- name: Require a measured IIS configuration after applying it on B
+  vars:
+    observed: "{{ campaign_iis_read.output[0] | from_json }}"
+  ansible.builtin.assert:
+    that:
+      - campaign_iis_read.output | length == 1
+      - observed.schema_version == 'samurai.windows_iis_function_observation/v1'
+      - observed.observation_state == 'observed'
+      - observed.feature_installed is sameas true
+      - observed.configuration is mapping
+      - observed.configuration_writes == 0
+      - observed.service_mutations == 0
+      - observed.services | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | sort == ['W3SVC', 'WAS']
+    quiet: true
+    fail_msg: "IIS configuration or services could not be read from the candidate"
+
+- name: Keep the measured IIS configuration and disk identities for the controller
+  ansible.builtin.set_fact:
+    campaign_iis_receipt:
+      schema: samurai.windows_iis_receipt/v1
+      organization_id: "{{ organization_id | int }}"
+      execution_id: "{{ samurai_execution_id }}"
+      source_instance_id: "{{ samurai_source_instance_id }}"
+      candidate_instance_id: "{{ replacement.instance_id }}"
+      volumes: "{{ campaign_iis_apply.result.volumes }}"
+      configuration: "{{ (campaign_iis_read.output[0] | from_json).configuration }}"
+  no_log: true
+
+- name: Bind the IIS mount to the final generation and verified replication operations
+  ansible.builtin.set_fact:
+    campaign_iis_receipt: >-
+      {{ campaign_iis_receipt | combine({
+          'plan': campaign_iis_record.plan,
+          'generation': campaign_data_sync_final_generation | int,
+          'replication_ids': campaign_data_sync_volume_results | selectattr('stage', 'equalto', 'final')
+                             | map(attribute='replication_execution_id') | sort | list
+      }) }}
+  no_log: true
+  when: campaign_iis_record.volumes | length > 0

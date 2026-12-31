@@ -226,6 +226,10 @@
               - campaign_configuration_source is undefined
               - campaign_winrm_https_receipt is undefined
               - winrm_record is undefined
+              - campaign_iis_record is undefined
+              - campaign_iis_receipt is undefined
+              - campaign_iis_apply is undefined
+              - campaign_iis_read is undefined
             quiet: true
           when: samurai_candidate_windows | bool
 
@@ -293,6 +297,14 @@
               when:
                 - not (samurai_candidate_windows | bool)
                 - data_sync_items | length > 0
+
+        - name: "Configure IIS from the approved source after the last verified copy"
+          ansible.builtin.include_tasks: tasks/campaign_iis_apply.yml
+          vars:
+            campaign_iis_record: "{{ campaign_configuration_source.json.iis }}"
+          when:
+            - samurai_candidate_windows | bool
+            - campaign_configuration_source.json.iis is defined
 
         - name: "Publish the static document after data volumes are mounted"
           ansible.builtin.include_tasks: tasks/campaign_file_tree_apply.yml

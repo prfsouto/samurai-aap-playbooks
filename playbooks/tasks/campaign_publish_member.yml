@@ -10,6 +10,8 @@
              if campaign_file_tree_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'local_accounts_receipt': campaign_local_accounts_receipt}
              if campaign_local_accounts_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
+             {'iis_receipt': campaign_iis_receipt}
+             if campaign_iis_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'configuration_receipt': campaign_configuration_receipt}
              if campaign_configuration_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'winrm_https_receipt': campaign_winrm_https_receipt}
