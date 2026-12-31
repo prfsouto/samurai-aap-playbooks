@@ -8,7 +8,8 @@ from jinja2.nativetypes import NativeEnvironment
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAY = yaml.safe_load((ROOT / "playbooks/campaign_prepare.yml").read_text())[0]
-TASKS = PLAY["tasks"][1]["block"]
+PREPARATION = PLAY["tasks"][1]
+TASKS = PREPARATION["block"]
 CONTEXT = next(task for task in TASKS if task["name"] == "Bind data copy to the observed candidate")
 CLOUD = yaml.safe_load((ROOT / "roles/data_sync/tasks/cloud_source.yml").read_text())
 ENV = NativeEnvironment(undefined=StrictUndefined)
@@ -37,7 +38,7 @@ def test_cloud_source_consumes_the_observed_candidate_context():
     ({}, False), ({"data_sync_destination_intents": []}, False), ({"data_sync_destination_intents": [{"id": 1}]}, True),
     ({"samurai_system_disk_copy": True}, True), ({"samurai_system_disk_copy": False}, False)])
 def test_only_a_campaign_that_copies_requires_data_context(sent, copies):
-    campaign_copies = ENV.from_string(PLAY["vars"]["campaign_copies"]).render(**sent)
+    campaign_copies = ENV.from_string(PREPARATION["vars"]["campaign_copies"]).render(**sent)
     assert ENV.compile_expression(CONTEXT["when"])(campaign_copies=campaign_copies) is copies
 
 
