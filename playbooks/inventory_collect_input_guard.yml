@@ -50,6 +50,13 @@
   ansible.builtin.assert:
     that:
       - forbidden | length == 0
+      - >-
+        ((target_shell_type | default('sh')) != 'powershell' and (target_connection_type | default('ssh')) == 'ssh')
+        or (effective.inventory_collect_windows_storage is undefined and
+            effective.inventory_collect_windows_iis_function is undefined and
+            effective.inventory_collect_functional is undefined and
+            effective.inventory_collect_document is undefined and
+            effective.inventory_collect_document_json is undefined)
       # Esta play não coleta fatos: ``ansible_facts`` preenchido aqui só pode ter vindo do lançamento.
       - ansible_facts | default({}) | length == 0
       - (effective.ansible_connection | default('')) == (target_connection_type | default('ssh'))
