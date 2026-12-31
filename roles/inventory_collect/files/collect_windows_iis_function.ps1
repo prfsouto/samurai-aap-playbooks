@@ -30,17 +30,149 @@ function Read-IisFolderAcl([string]$Path) {
     } catch { return $null }
 }
 
-function Test-IisReadGrant($Acl, [string[]]$Sids, [int]$Required = 0x200a9) {
+function Test-IisReadGrant($Acl, [string[]]$Sids, [int]$Required = 0x200a9, [switch]$RejectDeny) {
     # Only positive grants to known principals count. Unresolved denials cannot prove access.
     $mask = 0
     foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ([int]$rule.PropagationFlags -band 2) { continue }
+        if ($RejectDeny -and $rule.AccessControlType -ne 'Allow') { return $false }
         $bits = [int]$rule.FileSystemRights -band $required
         if (!$bits) { continue }
         if ($rule.AccessControlType -ne 'Allow') { return $false }
         if ($rule.IdentityReference.Value -in $Sids) { $mask = $mask -bor $bits }
     }
     return $mask -eq $required
+}
+
+function Test-IisDefaultEndpoint($Manager, $Site, $App, $Dir) {
+    if ($Site.Name -cne 'Default Web Site' -or $Site.Id -ne 1 -or $Site.State -ne 'Started' -or
+        $Site.Applications.Count -ne 1 -or $App.Path -ne '/' -or $App.VirtualDirectories.Count -ne 1 -or
+        $Dir.Path -ne '/' -or $Dir.PhysicalPath -ne '%SystemDrive%\inetpub\wwwroot' -or $Dir.UserName -or
+        $Manager.ApplicationPools[$App.ApplicationPoolName].State -ne 'Started' -or
+        $Site.Bindings.Count -ne 1 -or $Site.Bindings[0].Protocol -ne 'http' -or
+        $Site.Bindings[0].BindingInformation -ne '*:80:') { return $false }
+    $matchesRoot = 0
+    foreach ($other in $Manager.Sites) {
+        foreach ($binding in $other.Bindings) {
+            if ($binding.Protocol -ne 'http') { continue }
+            if ($binding.BindingInformation -notmatch '^(.+):(\d+):([^:]*)\z') { return $false }
+            if ([int]$Matches[2] -ne 80) { continue }
+            if ($binding.BindingInformation -eq '*:80:' -and $other.Id -eq $Site.Id) { $matchesRoot++; continue }
+            # Only distinct DNS names can share this wildcard service without claiming the loopback Host.
+            if ($Matches[1] -ne '*' -or [Uri]::CheckHostName($Matches[3]) -ne 'Dns') { return $false }
+        }
+    }
+    return $matchesRoot -eq 1
+}
+
+function Read-IisDefaultDocument($Config, [string]$Root) {
+    $defaults = $Config.GetSection('system.webServer/defaultDocument')
+    if ($defaults.GetAttributeValue('enabled') -isnot [bool] -or !$defaults.GetAttributeValue('enabled')) { return $null }
+    $entries = @(Get-ChildItem -LiteralPath $Root -Force -ErrorAction Stop)
+    if ($entries.Name -contains 'web.config') { return $null }
+    foreach ($candidate in $defaults.GetCollection('files')) {
+        $name = [string]$candidate.GetAttributeValue('value')
+        if ($name -notmatch '^[a-z0-9_-]+\.[a-z0-9]+\z') { return $null }
+        $found = @($entries | Where-Object { $_.Name -eq $name })
+        if (!$found.Count) { continue }
+        $file = $found[0]
+        if ($found.Count -ne 1 -or $name -notmatch '\.html?\z' -or $file.PSIsContainer -ne $false -or
+            $file.FullName -ne "$Root\$name" -or $file.Length -lt 1 -or $file.Length -gt 4MB -or
+            ($file.Attributes -band [IO.FileAttributes]'ReparsePoint,Encrypted,Hidden,System')) { return $null }
+        return $file
+    }
+}
+
+function Test-IisStaticHandler($HostConfig, [string]$Location, [string]$Name) {
+    $active = @(foreach ($module in $HostConfig.GetSection('system.webServer/modules', $Location).GetCollection()) {
+        $module.GetAttributeValue('name')
+    })
+    if ('AnonymousAuthenticationModule' -notin $active -or 'DefaultDocumentModule' -notin $active -or
+        'StaticFileModule' -notin $active -or ($active -match 'Rewrite|RequestRouting')) { return $false }
+    foreach ($handler in $HostConfig.GetSection('system.webServer/handlers', $Location).GetCollection()) {
+        $verbs = $handler.GetAttributeValue('verb') -split ','
+        if ('GET' -notin $verbs -and '*' -notin $verbs) { continue }
+        $pattern = $handler.GetAttributeValue('path')
+        if ($Name -notlike $pattern -and '/' -notlike $pattern -and '' -notlike $pattern) { continue }
+        $modules = $handler.GetAttributeValue('modules') -split ','
+        return $pattern -eq '*' -and 'StaticFileModule' -in $modules -and 'DefaultDocumentModule' -in $modules -and
+            !($modules | Where-Object { $_ -notin 'StaticFileModule','DefaultDocumentModule','DirectoryListingModule' })
+    }
+    return $false
+}
+
+function New-IisAnonymousRequest {
+    # A unique query keeps this read out of the HTTP.sys response cache.
+    $request = [Net.HttpWebRequest]::Create('http://127.0.0.1/?iis_read=' + [guid]::NewGuid().ToString('N'))
+    $request.Method = 'GET'
+    $request.Proxy = $null
+    $request.UseDefaultCredentials = $false
+    $request.Credentials = $null
+    $request.PreAuthenticate = $false
+    $request.CookieContainer = $null
+    $request.AllowAutoRedirect = $false
+    $request.AutomaticDecompression = [Net.DecompressionMethods]::None
+    $request.Headers['Accept-Encoding'] = 'identity'
+    $request.CachePolicy = [Net.Cache.RequestCachePolicy]::new([Net.Cache.RequestCacheLevel]::BypassCache)
+    $request.Headers['Cache-Control'] = 'no-cache, no-store'
+    $request.Headers['Pragma'] = 'no-cache'
+    $request.KeepAlive = $false
+    $request.Timeout = 5000
+    $request.ReadWriteTimeout = 5000
+    return $request
+}
+
+function Test-IisAnonymousDocument($File) {
+    $request = New-IisAnonymousRequest
+    $stream = $response = $null
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        # Keep a shared read handle open across the GET so the document cannot be replaced or written.
+        $stream = $File.OpenRead()
+        if ($stream.Length -ne $File.Length) { return $false }
+        $expected = [BitConverter]::ToString($sha.ComputeHash($stream))
+        $response = $request.GetResponse()
+        if ([int]$response.StatusCode -ne 200 -or $response.ResponseUri -ne $request.RequestUri -or
+            $response.IsFromCache -ne $false -or $response.ContentLength -ne $File.Length -or
+            $response.ContentType -notmatch '^text/html(?:;|$)') { return $false }
+        foreach ($header in 'Location','Content-Encoding','Content-Range','Transfer-Encoding','Via','Age','X-Cache','WWW-Authenticate') {
+            if ($response.Headers[$header]) { return $false }
+        }
+        return $expected -ceq [BitConverter]::ToString($sha.ComputeHash($response.GetResponseStream()))
+    } finally {
+        if ($response) { $response.Close() }
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+function Test-IisDefaultAnonymousRead($Acl, $Manager, $Site, $App, $Dir, $Config, $Principals) {
+    try {
+        if (!(Test-IisDefaultEndpoint $Manager $Site $App $Dir) -or
+            !(Test-IisReadGrant $Acl $Principals -RejectDeny)) { return $false }
+        $root = "$env:SystemDrive\inetpub\wwwroot"
+        $file = Read-IisDefaultDocument $Config $root
+        if (!$file) { return $false }
+        $hostConfig = $Manager.GetApplicationHostConfiguration()
+        $location = "$($Site.Name)/$($file.Name)"
+        if (!(Test-IisStaticHandler $hostConfig $Site.Name $file.Name) -or
+            !(Test-IisStaticHandler $hostConfig $location $file.Name)) { return $false }
+        $auth = $hostConfig.GetSection('system.webServer/security/authentication/anonymousAuthentication', $location)
+        if ($auth.GetAttributeValue('enabled') -isnot [bool] -or !$auth.GetAttributeValue('enabled') -or
+            $auth.GetAttributeValue('userName') -ne 'IUSR') { return $false }
+        $fileAcl = Get-Acl -LiteralPath $file.FullName -ErrorAction Stop
+        if (!(Test-IisReadGrant $fileAcl $Principals 0x20089 -RejectDeny)) { return $false }
+        $sections = [Security.AccessControl.AccessControlSections]'Owner,Group,Access'
+        $before = $Acl.GetSecurityDescriptorSddlForm($sections)
+        $fileBefore = $fileAcl.GetSecurityDescriptorSddlForm($sections)
+        if (!$before -or !$fileBefore -or !(Test-IisAnonymousDocument $file)) { return $false }
+        $after = Read-IisFolderAcl $Dir.PhysicalPath
+        $same = Read-IisDefaultDocument $Config $root
+        return $after -and $same -and $same.FullName -ceq $file.FullName -and
+            $same.Length -eq $file.Length -and $same.LastWriteTimeUtc -eq $file.LastWriteTimeUtc -and
+            $after.GetSecurityDescriptorSddlForm($sections) -ceq $before -and
+            (Get-Acl -LiteralPath $same.FullName -ErrorAction Stop).GetSecurityDescriptorSddlForm($sections) -ceq $fileBefore
+    } catch { return $false }
 }
 
 function Read-IisAccess($Acl, $Manager, $Site, $App, $Dir) {
@@ -62,7 +194,8 @@ function Read-IisAccess($Acl, $Manager, $Site, $App, $Dir) {
         if (!$manual) { $principals += 'S-1-5-32-568' }
         $poolRead = Test-IisReadGrant $Acl $principals
         $path = if ($Dir.Path -eq '/') { $App.Path } else { $App.Path.TrimEnd('/') + $Dir.Path }
-        $section = $Manager.GetWebConfiguration($Site.Name, $path).GetSection('system.webServer/security/authentication/anonymousAuthentication')
+        $config = $Manager.GetWebConfiguration($Site.Name, $path)
+        $section = $config.GetSection('system.webServer/security/authentication/anonymousAuthentication')
         if ($section.GetAttributeValue('enabled') -isnot [bool]) { return $null }
         $anonymous = if (!$section.GetAttributeValue('enabled')) { 'disabled' }
             elseif (!$section.GetAttributeValue('userName')) { 'pool' }
@@ -71,7 +204,11 @@ function Read-IisAccess($Acl, $Manager, $Site, $App, $Dir) {
             pool_sid = $sid
             pool_read = $poolRead
             anonymous = $anonymous
-            anonymous_read = if ($anonymous -eq 'iusr') { Test-IisReadGrant $Acl @('S-1-5-17','S-1-1-0') }
+            anonymous_read = if ($anonymous -eq 'iusr') {
+                    if ($Dir.PhysicalPath -eq '%SystemDrive%\inetpub\wwwroot') {
+                        $poolRead -and (Test-IisDefaultAnonymousRead $Acl $Manager $Site $App $Dir $config $principals)
+                    } else { Test-IisReadGrant $Acl @('S-1-5-17','S-1-1-0') }
+                }
                 elseif ($anonymous -eq 'pool') { $poolRead } else { $null }
         }
     } catch { return $null }
