@@ -234,6 +234,13 @@
         {{ _iic_observed and not _iic_services.failed }}
   tags: [inventory_collect, collect, functional]
 
+- name: "[inventory_collect] Measure authenticated Windows management and service accounts"
+  ansible.builtin.include_tasks: collect_windows_service_capabilities.yml
+  when:
+    - windows_program_usage_request is defined
+    - windows_service_reader_sha256 is defined
+  tags: [inventory_collect, collect, functional]
+
 - name: "[inventory_collect] Observe the existing private HTTPS management endpoint"
   ansible.builtin.include_tasks: observe_winrm_https.yml
   when: (ansible_connection | default('')) == 'samurai_winrm'
