@@ -11,6 +11,9 @@ $partitions = @(Get-Partition)
 $volumes = @(Get-Volume)
 $observed = @(
     foreach ($disk in $disks) {
+        if ($disk.IsReadOnly -isnot [bool] -or $disk.IsOffline -isnot [bool]) {
+            throw 'Windows disk access mode was not observed.'
+        }
         if ([string]::IsNullOrWhiteSpace($disk.Path)) {
             throw 'An observed disk has no native device path.'
         }
@@ -19,14 +22,20 @@ $observed = @(
             serial_number = ([string]$disk.SerialNumber).Trim()
             size = [long]$disk.Size
             number = [int]$disk.Number
+            is_read_only = $disk.IsReadOnly
+            is_offline = $disk.IsOffline
             partition_style = [string]$disk.PartitionStyle
             bus_type = [string]$disk.BusType
             clustered = [bool]$disk.IsClustered
             partitions = @(
                 foreach ($partition in @($partitions | Where-Object DiskNumber -eq $disk.Number)) {
+                    if ($partition.IsReadOnly -isnot [bool]) {
+                        throw 'Windows partition access mode was not observed.'
+                    }
                     $accessPaths = @($partition.AccessPaths | Where-Object { $_ })
                     [pscustomobject]@{
                         number = [int]$partition.PartitionNumber
+                        is_read_only = $partition.IsReadOnly
                         guid = [string]$partition.Guid
                         size = [long]$partition.Size
                         access_paths = $accessPaths
@@ -45,4 +54,4 @@ $observed = @(
         }
     }
 )
-ConvertTo-Json -InputObject @{ schema_version = 1; disks = $observed } -Depth 8 -Compress
+ConvertTo-Json -InputObject @{ schema_version = 2; disks = $observed } -Depth 8 -Compress
