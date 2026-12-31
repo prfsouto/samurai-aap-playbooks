@@ -222,3 +222,8 @@
       systemd_no_degraded: >-
         {{ _iic_observed and not _iic_services.failed }}
   tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Observe the existing private HTTPS management endpoint"
+  ansible.builtin.include_tasks: observe_winrm_https.yml
+  when: (ansible_connection | default('')) == 'samurai_winrm'
+  tags: [inventory_collect, collect, functional]

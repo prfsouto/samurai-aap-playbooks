@@ -1,0 +1,66 @@
+---
+- name: Require the private Windows instance authorized for this attempt
+  ansible.builtin.assert:
+    that:
+      - samurai_engine_callback_auth is sameas true
+      - samurai_candidate_windows is sameas true
+      - samurai_destination_provider == 'aws'
+      - ansible_connection == 'ssh'
+      - inventory_hostname == replacement.hostname
+      - replacement.instance_id != samurai_source_instance_id
+      - replacement.public_ip | default('', true) == ''
+      - replacement.private_ip == ansible_host
+      - winrm_record is mapping
+      - winrm_record.organization_id is integer and winrm_record.organization_id == organization_id | int
+      - winrm_record.execution_id == samurai_execution_id
+      - winrm_record.source_instance_id == samurai_source_instance_id
+      - winrm_record.candidate_instance_id == replacement.instance_id
+      - winrm_record.candidate_private_ip == replacement.private_ip
+      - campaign_winrm_https_receipt is undefined
+      - campaign_winrm_verified is undefined
+      - campaign_winrm_observation is undefined
+    quiet: true
+
+- name: Check the private reader ranges and certificate limit before any change
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/files/verify_windows_winrm_https.py"]
+    stdin: "{{ {'record': winrm_record} | to_json }}"
+  delegate_to: localhost
+  changed_when: false
+  no_log: true
+
+- name: Preserve the approved HTTPS listener only on the replacement
+  ansible.windows.win_powershell:
+    script: |
+      param([string]$CommandJson, [string]$ExpectedName)
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_winrm_https.ps1') }}
+    parameters:
+      CommandJson: "{{ winrm_record | to_json }}"
+      ExpectedName: "{{ replacement.hostname }}"
+    error_action: stop
+
+- name: Reread the listener and the effective Windows firewall on the candidate
+  ansible.windows.win_powershell:
+    script: |
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+      $Ansible.Changed = $false
+      $Ansible.Result = Read-SamuraiWinRM
+    depth: 4
+    error_action: stop
+  register: campaign_winrm_observation
+  changed_when: false
+  no_log: true
+
+- name: Check the certificate from the controller without logging in
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/files/verify_windows_winrm_https.py"]
+    stdin: "{{ {'record': winrm_record, 'guest': campaign_winrm_observation.result} | to_json }}"
+  delegate_to: localhost
+  register: campaign_winrm_verified
+  changed_when: false
+  no_log: true
+
+- name: Retain the public receipt for this member
+  ansible.builtin.set_fact:
+    campaign_winrm_https_receipt: "{{ campaign_winrm_verified.stdout | from_json }}"

@@ -1,0 +1,50 @@
+---
+- name: "[inventory_collect] Bind the extra Windows reading to the already verified session"
+  ansible.builtin.assert:
+    that:
+      - ansible_connection == 'samurai_winrm'
+      - ansible_port | int == 5986
+      - ansible_winrm_server_cert_validation == 'validate'
+      - ansible_samurai_winrm_fingerprint == target_winrm_fingerprint
+      - inventory_collect_winrm_guest is undefined
+      - inventory_collect_winrm_tls is undefined
+    quiet: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Record only a complete listener, certificate and reader scope"
+  tags: [inventory_collect, collect, functional]
+  block:
+    - name: "[inventory_collect] Read the existing guest listener and effective Windows firewall"
+      ansible.windows.win_powershell:
+        script: |
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+          $Ansible.Changed = $false
+          $Ansible.Result = Read-SamuraiWinRM
+        depth: 4
+        error_action: stop
+      register: inventory_collect_winrm_guest
+      changed_when: false
+      no_log: true
+
+    - name: "[inventory_collect] Compare the same HTTPS leaf from the controller without credentials"
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/files/verify_windows_winrm_https.py"]
+        stdin: >-
+          {{ {'guest': inventory_collect_winrm_guest.result,
+              'address': target_host,
+              'enrolled_fingerprint': hostvars[inventory_hostname].ansible_samurai_winrm_fingerprint} | to_json }}
+      delegate_to: localhost
+      register: inventory_collect_winrm_tls
+      changed_when: false
+      no_log: true
+
+    - name: "[inventory_collect] Carry only the public Windows HTTPS observation"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'winrm_https': inventory_collect_winrm_tls.stdout | from_json}) }}
+  rescue:
+    - name: "[inventory_collect] Distinguish a working transport from an unverified listener scope"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'winrm_https': {
+              'schema': 'samurai.windows_winrm_observation/v1', 'status': 'unavailable'}}) }}
