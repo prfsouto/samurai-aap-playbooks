@@ -2,14 +2,14 @@
 - name: "Prepare one real candidate per Controller slice"
   hosts: all
   gather_facts: false
-  vars:
-    # Discos de dados, arquivos do disco do sistema, ou os dois: sem nenhum, não há etapa de cópia nem pausa de A.
-    campaign_copies: "{{ data_sync_destination_intents | default([]) | length > 0 or samurai_system_disk_copy | default(false) | bool }}"
   tasks:
     - name: "Validate and load the reserved campaign member"
       ansible.builtin.include_tasks: tasks/campaign_member_entry.yml
 
     - name: "Prepare the candidate and its data"
+      vars:
+        # Discos de dados, arquivos do disco do sistema, ou os dois: sem nenhum, não há etapa de cópia nem pausa de A.
+        campaign_copies: "{{ data_sync_destination_intents | default([]) | length > 0 or samurai_system_disk_copy | default(false) | bool }}"
       block:
         - name: "Prepare private candidate access"
           ansible.builtin.include_tasks:
@@ -219,19 +219,6 @@
             apply:
               delegate_to: localhost
           when: samurai_file_tree is defined
-
-        - name: Refuse an injected Windows controller response
-          ansible.builtin.assert:
-            that:
-              - campaign_configuration_source is undefined
-              - campaign_winrm_https_receipt is undefined
-              - winrm_record is undefined
-              - campaign_iis_record is undefined
-              - campaign_iis_receipt is undefined
-              - campaign_iis_apply is undefined
-              - campaign_iis_read is undefined
-            quiet: true
-          when: samurai_candidate_windows | bool
 
         - name: "Read the approved configuration files before opening final delta"
           ansible.builtin.include_tasks:

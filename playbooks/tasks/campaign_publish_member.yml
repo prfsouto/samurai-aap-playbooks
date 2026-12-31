@@ -5,7 +5,19 @@
     aggregate: false
     data:
       "samurai_campaign_execution_{{ samurai_campaign_server_execution_id }}": >-
-        {{ campaign_member_observation | combine(
+        {{ {'organization_id': organization_id,
+            'campaign_server_execution_id': samurai_campaign_server_execution_id,
+            'attempt_id': samurai_execution_id,
+            'replacement': replacement | default({}),
+            'new_hostname': new_hostname,
+            'new_ip': data_continuity_candidate_address | default(''),
+            'data_sync_destination_bindings': data_sync_destination_bindings | default([]),
+            'data_sync_volume_results': campaign_data_sync_volume_results | default([]),
+            'validation_passed': validation_passed | default(false),
+            'preparation_completed': campaign_preparation_completed | default(false),
+            'candidate_infrastructure': candidate_infrastructure | default({}),
+            'destination_observation': campaign_destination_observation | default({})}
+           | combine(
              {'file_tree_receipt': campaign_file_tree_receipt}
              if campaign_file_tree_receipt is defined and campaign_preparation_completed | default(false) | bool else {}) | combine(
              {'local_accounts_receipt': campaign_local_accounts_receipt}
@@ -23,17 +35,3 @@
              if campaign_data_sync_tracked_resources is defined else {}) | combine(
              {'data_sync_destination_reread_results': campaign_data_sync_destination_reread_results}
              if campaign_data_sync_destination_reread_results is defined else {}) }}
-  vars:
-    campaign_member_observation:
-        organization_id: "{{ organization_id }}"
-        campaign_server_execution_id: "{{ samurai_campaign_server_execution_id }}"
-        attempt_id: "{{ samurai_execution_id }}"
-        replacement: "{{ replacement | default({}) }}"
-        new_hostname: "{{ new_hostname }}"
-        new_ip: "{{ data_continuity_candidate_address | default('') }}"
-        data_sync_destination_bindings: "{{ data_sync_destination_bindings | default([]) }}"
-        data_sync_volume_results: "{{ campaign_data_sync_volume_results | default([]) }}"
-        validation_passed: "{{ validation_passed | default(false) }}"
-        preparation_completed: "{{ campaign_preparation_completed | default(false) }}"
-        candidate_infrastructure: "{{ candidate_infrastructure | default({}) }}"
-        destination_observation: "{{ campaign_destination_observation | default({}) }}"

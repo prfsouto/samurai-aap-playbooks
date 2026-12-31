@@ -1,10 +1,5 @@
 ---
 - name: "Require exactly one reserved candidate in this slice"
-  vars:
-    campaign_reserved_attempt_matches: >-
-      {{ samurai_campaign_attempts | dict2items
-         | selectattr('key', 'in', [samurai_campaign_member.samurai_campaign_server_execution_id | string,
-                                  samurai_campaign_member.samurai_campaign_server_execution_id | int]) | list }}
   ansible.builtin.assert:
     that:
       - ansible_play_hosts_all | length == 1
@@ -15,13 +10,48 @@
       - inventory_hostname | lower not in ['localhost', '127.0.0.1', 'all', 'ungrouped']
       - samurai_campaign_member.organization_id | string == organization_id | string
       - samurai_campaign_member.samurai_campaign_server_execution_id | int > 0
-      - campaign_reserved_attempt_matches | length == 1
-      - campaign_reserved_attempt_matches[0].key is string or campaign_reserved_attempt_matches[0].key is integer
-      - campaign_reserved_attempt_matches[0].value == samurai_campaign_member.samurai_execution_id
+      - samurai_campaign_attempts is mapping
+      - samurai_campaign_attempts.keys() | reject('string') | reject('integer') | list | length == 0
+      - >-
+        samurai_campaign_attempts.keys()
+        | select('in', [samurai_campaign_member.samurai_campaign_server_execution_id | string,
+                        samurai_campaign_member.samurai_campaign_server_execution_id | int])
+        | list | length == 1
+      - >-
+        (samurai_campaign_attempts[samurai_campaign_member.samurai_campaign_server_execution_id | string]
+         | default(samurai_campaign_attempts[samurai_campaign_member.samurai_campaign_server_execution_id | int]))
+        == samurai_campaign_member.samurai_execution_id
+      # Only a member may carry initial copy items. A launch variable would shadow the engine's next stage.
+      - data_sync_items is undefined
+      - >-
+        (query('ansible.builtin.varnames', '^.+') + (samurai_campaign_member.keys() | list))
+        | select('match', '^campaign_(iis|data_sync)_') | list | length == 0
+      - >-
+        (query('ansible.builtin.varnames', '^.+') + (samurai_campaign_member.keys() | list))
+        | intersect([
+             'campaign_reserved_attempt_matches', 'new_hostname', 'campaign_preparation_completed',
+             'campaign_member_observation', 'campaign_provision_publication', 'replacement',
+             'validation_passed', 'candidate_infrastructure', 'data_continuity_candidate_address',
+             'samurai_candidate_windows', 'campaign_windows_devices', 'campaign_devices',
+             'campaign_destination_observation', 'aws_replacement_destination_bindings', 'azure_replacement_destination_bindings',
+             'data_sync_destination_bindings', 'campaign_copies', 'campaign_copy_operation',
+             'campaign_copy_items', 'campaign_open_stage', 'campaign_system_disk',
+             'campaign_volume_publication', 'data_sync_item', 'data_sync_item_stage',
+             'data_sync_item_volume_id', 'data_sync_item_destination_volume', 'data_sync_execution_id',
+             'data_sync_result', 'data_sync_run', 'data_sync_verify',
+             'data_sync_verify_run', 'data_sync_verify_clock', 'data_sync_verify_measured_at',
+             'data_sync_current_devices', 'data_sync_resolved_device', 'data_sync_destination_serial',
+             'data_sync_destination_volume_id', 'data_sync_system_copy', 'data_sync_windows_devices',
+             'data_sync_windows_health', 'data_sync_windows_validation_disks', 'data_sync_windows_verify_clock',
+             'campaign_file_tree_receipt', 'campaign_local_accounts_receipt', 'campaign_configuration_receipt',
+             'campaign_configuration_source', 'campaign_winrm_https_receipt', 'winrm_record'
+          ]) | length == 0
       - samurai_campaign_member.samurai_commit_barrier_passed is sameas false
       - samurai_commit_barrier_passed is sameas false
       - samurai_engine_callback_auth is sameas true
-    fail_msg: "This slice must contain exactly its reserved candidate and current campaign attempt"
+    fail_msg: >-
+      This slice must contain exactly its reserved candidate and current campaign attempt.
+      Internal fields are reserved for preparation results.
     quiet: true
 
 - name: "Load the frozen public inputs of this candidate"
