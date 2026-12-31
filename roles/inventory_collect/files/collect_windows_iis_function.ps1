@@ -1,5 +1,16 @@
 $ErrorActionPreference = 'Stop'
 
+function Assert-IisLocalFolder([string]$Path) {
+    if ($Path -notmatch '^(?:[a-z]:|%SystemDrive%)\\(.+?)\\?\z') { throw 'Unsupported IIS directory' }
+    $relative = $Matches[1]
+    foreach ($part in $relative.Split('\')) {
+        if (!$part -or $part -match '[\x00-\x1F\x7F/<>:"|?*%=]|[. ]\z' -or
+            $part -match '^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00B9\u00B2\u00B3]) *(?:\.|\z)') {
+            throw 'Unsupported IIS directory'
+        }
+    }
+}
+
 function Read-IisFolderAcl([string]$Path) {
     # Do not resolve arbitrary environment variables or access remote shares as the collector.
     $local = $Path -replace '^%SystemDrive%(?=\\)', $env:SystemDrive
@@ -159,6 +170,7 @@ function Read-IisApplication($Application, $Manager, $Site) {
         application_pool = [string]$Application.ApplicationPoolName
         enabled_protocols = [string]$Application.EnabledProtocols
         virtual_directories = @(foreach ($directory in $Application.VirtualDirectories) {
+            Assert-IisLocalFolder $directory.PhysicalPath
             $acl = Read-IisFolderAcl $directory.PhysicalPath
             $access = Read-IisAccess $acl $Manager $Site $Application $directory
             $content = $null

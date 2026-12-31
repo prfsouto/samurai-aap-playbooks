@@ -190,6 +190,7 @@
   tags: [inventory_collect, collect, functional]
 
 - name: "[inventory_collect] Record functional observations (Windows)"
+  no_log: true
   vars:
     _iic_services: >-
       {{ inventory_collect_win_services.stdout | from_json
