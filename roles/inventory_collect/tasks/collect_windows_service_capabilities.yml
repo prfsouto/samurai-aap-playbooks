@@ -1,0 +1,40 @@
+---
+- name: "[inventory_collect] Observe Windows capabilities through the authenticated session"
+  block:
+    - name: "[inventory_collect] Check the fixed reader and the collector identity"
+      ansible.builtin.assert:
+        that:
+          - inventory_collect_service_capabilities is undefined
+          - inventory_collect_functional.windows_management is undefined
+          - ansible_connection in ['ssh', 'samurai_winrm']
+          - ansible_facts.samurai_windows_program_usage.binding == windows_program_usage_request
+          - windows_program_usage_request.samurai_execution_id == samurai_execution_id
+          - windows_program_usage_request.target_host == inventory_collect_target_host
+          - windows_program_usage_request.organization_id == (inventory_collect_organization_id | int)
+          - lookup('ansible.builtin.file', role_path + '/files/collect_windows_service_capabilities.ps1') | hash('sha256') == windows_service_reader_sha256
+      no_log: true
+
+    - name: "[inventory_collect] Read the session process and the service identities"
+      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path + '/files/collect_windows_service_capabilities.ps1') }}"
+      register: inventory_collect_service_capabilities
+      changed_when: false
+      timeout: 60
+      no_log: true
+
+    - name: "[inventory_collect] Bind the measurement to this managed collection"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'windows_management': {
+             'schema': 'samurai.windows_service_observation/v1',
+             'binding': windows_program_usage_request,
+             'reader_sha256': windows_service_reader_sha256,
+             'connection': ansible_connection,
+             'reading': inventory_collect_service_capabilities.stdout | from_json
+          }}) }}
+      no_log: true
+  rescue:
+    - name: "[inventory_collect] Mark the additional observation unavailable"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: "{{ inventory_collect_functional | combine({'windows_management': {'status': 'unavailable'}}) }}"
+      no_log: true
+  tags: [inventory_collect, collect, functional]
