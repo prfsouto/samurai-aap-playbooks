@@ -2,14 +2,14 @@
 - name: "Prepare one real candidate per Controller slice"
   hosts: all
   gather_facts: false
-  vars:
-    # Discos de dados, arquivos do disco do sistema, ou os dois: sem nenhum, não há etapa de cópia nem pausa de A.
-    campaign_copies: "{{ data_sync_destination_intents | default([]) | length > 0 or samurai_system_disk_copy | default(false) | bool }}"
   tasks:
     - name: "Validate and load the reserved campaign member"
       ansible.builtin.include_tasks: tasks/campaign_member_entry.yml
 
     - name: "Prepare the candidate and its data"
+      vars:
+        # Discos de dados, arquivos do disco do sistema, ou os dois: sem nenhum, não há etapa de cópia nem pausa de A.
+        campaign_copies: "{{ data_sync_destination_intents | default([]) | length > 0 or samurai_system_disk_copy | default(false) | bool }}"
       block:
         - name: "Prepare private candidate access"
           ansible.builtin.include_tasks:
@@ -220,15 +220,6 @@
               delegate_to: localhost
           when: samurai_file_tree is defined
 
-        - name: Refuse an injected Windows controller response
-          ansible.builtin.assert:
-            that:
-              - campaign_configuration_source is undefined
-              - campaign_winrm_https_receipt is undefined
-              - winrm_record is undefined
-            quiet: true
-          when: samurai_candidate_windows | bool
-
         - name: "Read the approved configuration files before opening final delta"
           ansible.builtin.include_tasks:
             file: tasks/campaign_configuration_read.yml
@@ -293,6 +284,14 @@
               when:
                 - not (samurai_candidate_windows | bool)
                 - data_sync_items | length > 0
+
+        - name: "Configure IIS from the approved source after the last verified copy"
+          ansible.builtin.include_tasks: tasks/campaign_iis_apply.yml
+          vars:
+            campaign_iis_record: "{{ campaign_configuration_source.json.iis }}"
+          when:
+            - samurai_candidate_windows | bool
+            - campaign_configuration_source.json.iis is defined
 
         - name: "Publish the static document after data volumes are mounted"
           ansible.builtin.include_tasks: tasks/campaign_file_tree_apply.yml
