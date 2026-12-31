@@ -75,6 +75,9 @@ function Confirm-IisFolder($Directory, $Drives) {
     } elseif ($path -notmatch '^[A-Za-z]:\\' -or $path.Substring(0,3) -notin $Drives) {
         throw 'IIS folder is outside the approved volumes'
     }
+    if (!$Directory.acl_sddl -or $Directory.access.pool_read -isnot [bool] -or !$Directory.access.pool_read -or
+        $Directory.access.anonymous_read -isnot [bool] -or !$Directory.access.anonymous_read -or
+        $Directory.access.anonymous -notin @('pool', 'iusr')) { throw 'IIS folder access is unverified' }
     if ($Directory.account -or $path.Substring(2) -match '[:%]' -or $path -match '\\\.\.?\\') {
         throw 'IIS folder requires a credential or path outside the approved scope'
     }
@@ -106,15 +109,19 @@ function Set-IisPool($Manager, $Spec) {
 }
 
 function Set-IisSite($Manager, $Spec) {
+    if ($Spec.auto_start -isnot [bool] -or $Spec.state -ne 'Started') { throw 'Unverified IIS site state' }
     $site = $Manager.Sites[$Spec.name]
     if (!$site) {
         $root = $Spec.applications | Where-Object path -eq '/'
         $folder = $root.virtual_directories | Where-Object path -eq '/'
         $first = $Spec.bindings[0]
         $site = $Manager.Sites.Add($Spec.name, $first.protocol, $first.bindingInformation, $folder.physical_path)
+    } elseif ((Get-Service -Name W3SVC).Status -eq 'Running') {
+        if ($site.State -eq 'Started') { $null = $site.Stop() }
+        if ($site.State -ne 'Stopped') { throw 'IIS site could not be isolated' }
     }
     $site.Id = [long]$Spec.id
-    $site.ServerAutoStart = $Spec.auto_start
+    $site.ServerAutoStart = $false
     if ($Spec.log_drive -eq 'disabled') { $site.LogFile.Enabled = $false }
     $site.Bindings.Clear()
     foreach ($item in $Spec.bindings) {
@@ -144,14 +151,51 @@ function Set-IisSite($Manager, $Spec) {
             if (!$folder) { $folder = $app.VirtualDirectories.Add($dir.path, $dir.physical_path) }
             $folder.PhysicalPath = $dir.physical_path
             $folder.LogonMethod = $dir.logon_method
-            if ($dir.access) {
-                $location = $Spec.name + $appSpec.path.TrimEnd('/') + $dir.path.TrimEnd('/')
-                $auth = $Manager.GetApplicationHostConfiguration().GetSection(
-                    'system.webServer/security/authentication/anonymousAuthentication', $location)
-                $auth.SetAttributeValue('enabled', ($dir.access.anonymous -ne 'disabled'))
-                if ($dir.access.anonymous -eq 'pool') { $auth.SetAttributeValue('userName', '') }
-                elseif ($dir.access.anonymous -eq 'iusr') { $auth.SetAttributeValue('userName', 'IUSR') }
-                elseif ($dir.access.anonymous -ne 'disabled') { throw 'Missing anonymous identity reference' }
+        }
+    }
+}
+
+function Confirm-IisCandidate {
+    if ((Read-SamuraiInstance).instanceId -cne $record.candidate_instance_id) { throw 'IIS candidate changed' }
+    foreach ($volume in $volumes) {
+        $disk = Get-IisProtectedDisk $volume $false
+        $partition = Get-Partition -DriveLetter $volume.mount_point.Substring(0,1)
+        if ($partition.DiskNumber -ne $disk.Number -or
+            ([string]$partition.Guid).Trim('{}') -ne ([string]$volume.source_partition_guid).Trim('{}')) {
+            throw 'IIS mount changed'
+        }
+    }
+}
+
+function Set-IisAuthentication($Manager, $Spec, [switch]$Verify) {
+    $site = $Manager.Sites[$Spec.name]
+    if (!$site -or $site.Id -ne [long]$Spec.id -or $site.ServerAutoStart -isnot [bool] -or $site.ServerAutoStart -or
+        $site.Applications.Count -ne $Spec.applications.Count -or
+        ((Get-Service -Name W3SVC).Status -eq 'Running' -and $site.State -ne 'Stopped')) {
+        throw 'IIS site registration differs'
+    }
+    foreach ($appSpec in $Spec.applications) {
+        $app = $site.Applications[$appSpec.path]
+        if (!$app -or $app.ApplicationPoolName -cne $appSpec.application_pool -or
+            $app.VirtualDirectories.Count -ne $appSpec.virtual_directories.Count) { throw 'IIS application differs' }
+        foreach ($dir in $appSpec.virtual_directories) {
+            $folder = $app.VirtualDirectories[$dir.path]
+            if (!$folder -or $folder.UserName -or $folder.PhysicalPath -ine $dir.physical_path) {
+                throw 'IIS physical directory differs'
+            }
+            Confirm-IisFolder $dir @($volumes.mount_point)
+            $location = $Spec.name + $appSpec.path.TrimEnd('/') + $dir.path.TrimEnd('/')
+            $auth = $Manager.GetApplicationHostConfiguration().GetSection(
+                'system.webServer/security/authentication/anonymousAuthentication', $location)
+            $user = if ($dir.access.anonymous -eq 'iusr') { 'IUSR' } else { '' }
+            if ($Verify) {
+                $enabled = $auth.GetAttributeValue('enabled')
+                if ($enabled -isnot [bool] -or !$enabled -or $auth.GetAttributeValue('userName') -ine $user) {
+                    throw 'IIS anonymous identity differs'
+                }
+            } else {
+                $auth.SetAttributeValue('enabled', $true)
+                $auth.SetAttributeValue('userName', $user)
             }
         }
     }
@@ -223,6 +267,7 @@ function Confirm-IisFirewall($Configuration, [string]$InstanceId) {
 }
 
 $failure = 'IIS candidate or source identity is missing'
+$registered = $false
 try {
     if ($record.schema -ne 'samurai.windows_iis_replacement/v1' -or
         $record.candidate_instance_id -cne $command.instance_id -or !$command.instance_id -or
@@ -262,11 +307,6 @@ try {
             $Ansible.Changed = $true
         }
     }
-    foreach ($name in 'WAS','W3SVC') {
-        if ($configuration.service_accounts | Where-Object { $_.name -eq $name -and $_.state -eq 'Running' }) {
-            if ((Get-Service -Name $name).Status -ne 'Running') { Start-Service -Name $name }
-        }
-    }
     $failure = 'IIS management API missing on the candidate'
     Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
     $manager = New-Object Microsoft.Web.Administration.ServerManager
@@ -287,23 +327,82 @@ try {
             Set-IisSite $manager $site
         }
         $failure = 'IIS candidate configuration could not be committed'
+        Confirm-IisCandidate
         $manager.CommitChanges()
+        $registered = $true
         $Ansible.Changed = $true
     } finally { $manager.Dispose() }
+
+    # IIS resolves location paths only after the site and applications have been persisted.
+    $failure = 'IIS candidate authentication could not be applied'
+    Confirm-IisCandidate
     $manager = New-Object Microsoft.Web.Administration.ServerManager
     try {
+        foreach ($spec in $configuration.sites) { Set-IisAuthentication $manager $spec }
+        Confirm-IisCandidate
+        $manager.CommitChanges()
+    } finally { $manager.Dispose() }
+
+    $failure = 'IIS candidate authentication or permissions differ from the approved inventory'
+    Confirm-IisCandidate
+    $manager = New-Object Microsoft.Web.Administration.ServerManager
+    try {
+        foreach ($spec in $configuration.application_pools) {
+            $pool = $manager.ApplicationPools[$spec.name]
+            if (!$pool -or $pool.ProcessModel.UserName -or [string]$pool.ProcessModel.IdentityType -ine $spec.identity_type -or
+                ($null -ne $spec.manual_group_membership -and
+                 $pool.ProcessModel.GetAttributeValue('manualGroupMembership') -ne $spec.manual_group_membership)) {
+                throw 'IIS pool identity differs'
+            }
+        }
+        foreach ($spec in $configuration.sites) { Set-IisAuthentication $manager $spec -Verify }
+        foreach ($name in 'WAS','W3SVC') {
+            if ($configuration.service_accounts | Where-Object { $_.name -eq $name -and $_.state -eq 'Running' }) {
+                if ((Get-Service -Name $name).Status -ne 'Running') { Start-Service -Name $name }
+            }
+        }
         $failure = 'IIS candidate site or application pool could not enter its measured state'
         foreach ($spec in $configuration.application_pools) {
             $pool = $manager.ApplicationPools[$spec.name]
             if ($spec.state -eq 'Started' -and $pool.State -eq 'Stopped') { $null = $pool.Start() }
             if ($spec.state -eq 'Stopped' -and $pool.State -eq 'Started') { $null = $pool.Stop() }
+            if ($pool.State -ne $spec.state) { throw $failure }
         }
         foreach ($spec in $configuration.sites) {
+            Confirm-IisCandidate
             $site = $manager.Sites[$spec.name]
             if ($site.State -eq 'Stopped') { $null = $site.Start() }
+            if ($site.State -ne 'Started') { throw $failure }
         }
+        $failure = 'IIS firewall permissions or listening ports could not be verified on the candidate'
+        Confirm-IisFirewall $configuration $record.candidate_instance_id
+        Confirm-IisCandidate
+        $failure = 'IIS candidate automatic startup could not be restored'
+        foreach ($spec in $configuration.sites) { $manager.Sites[$spec.name].ServerAutoStart = $spec.auto_start }
+        $manager.CommitChanges()
     } finally { $manager.Dispose() }
-    $failure = 'IIS firewall permissions or listening ports could not be verified on the candidate'
-    Confirm-IisFirewall $configuration $record.candidate_instance_id
     $Ansible.Result = @{volumes=$volumes}
-} catch { $Ansible.Result = @{failure=$failure} }
+} catch {
+    if ($registered) {
+        try {
+            if ((Read-SamuraiInstance).instanceId -cne $record.candidate_instance_id) { throw $failure }
+            $manager = New-Object Microsoft.Web.Administration.ServerManager
+            try {
+                $isolated = $true
+                $commit = $false
+                foreach ($spec in $configuration.sites) {
+                    try {
+                        $site = $manager.Sites[$spec.name]
+                        if (!$site -or $site.Id -ne [long]$spec.id) { throw $failure }
+                        if ($site.ServerAutoStart) { $site.ServerAutoStart = $false; $commit = $true }
+                        if ($site.State -eq 'Started') { $null = $site.Stop() }
+                        if ($site.State -ne 'Stopped') { $isolated = $false }
+                    } catch { $isolated = $false }
+                }
+                if ($commit) { $manager.CommitChanges() }
+                if (!$isolated) { throw $failure }
+            } finally { $manager.Dispose() }
+        } catch { $failure += '. Candidate isolation could not be confirmed' }
+    }
+    $Ansible.Result = @{failure=$failure}
+}
