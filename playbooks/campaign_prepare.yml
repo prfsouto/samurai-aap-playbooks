@@ -96,6 +96,7 @@
         - name: "Set Windows candidate hostname before any data snapshot"
           ansible.windows.win_hostname:
             name: "{{ new_hostname }}"
+          timeout: 120
           register: campaign_windows_hostname
           when: samurai_candidate_windows | bool
 
