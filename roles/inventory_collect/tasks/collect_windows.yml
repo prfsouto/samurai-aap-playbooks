@@ -100,6 +100,11 @@
   when: (inventory_collect_win_packages.rc | default(1)) != 0
   tags: [inventory_collect, collect]
 
+- name: "[inventory_collect] Collect program use for an identified Windows target"
+  ansible.builtin.include_tasks: collect_windows_program_usage.yml
+  when: windows_program_usage_request is defined
+  tags: [inventory_collect, collect]
+
 - name: "[inventory_collect] Observe the Windows feature catalog and the installed subset (read-only)"
   ansible.windows.win_shell: |
     $ErrorActionPreference = 'Stop'

@@ -1,0 +1,64 @@
+---
+- name: "[inventory_collect] Bind Windows program use to the managed collection"
+  block:
+    - name: "[inventory_collect] Verify the Windows program collector and target"
+      ansible.builtin.assert:
+        that:
+          - inventory_collect_windows_program_raw is undefined
+          - inventory_collect_windows_usage is undefined
+          - _usage is undefined
+          - _missing is undefined
+          - _unavailable is undefined
+          - windows_program_usage_request.organization_id == (inventory_collect_organization_id | int)
+          - windows_program_usage_request.samurai_execution_id == samurai_execution_id
+          - windows_program_usage_request.target_host == inventory_collect_target_host
+          - windows_program_usage_request.managed_server_id is integer and windows_program_usage_request.managed_server_id > 0
+          - windows_program_usage_request.collection_run_id is integer and windows_program_usage_request.collection_run_id > 0
+          - lookup('ansible.builtin.file', role_path + '/files/collect_windows_program_usage.ps1') | hash('sha256') == windows_program_usage_request.collector_sha256
+      no_log: true
+
+    - name: "[inventory_collect] Observe Windows program references (read-only)"
+      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path + '/files/collect_windows_program_usage.ps1') }}"
+      register: inventory_collect_windows_program_raw
+      changed_when: false
+      failed_when: false
+      timeout: 90
+      no_log: true
+
+    - name: "[inventory_collect] Record the observation with the controller-side identity"
+      vars:
+        _missing: {status: unavailable, observed: 0, unresolved: 0}
+        _unavailable:
+          programs: []
+          coverage:
+            registry64: "{{ _missing }}"
+            registry32: "{{ _missing }}"
+            services: "{{ _missing }}"
+            processes: "{{ _missing }}"
+            tasks: "{{ _missing }}"
+            dependencies: "{{ _missing }}"
+      ansible.builtin.set_fact:
+        inventory_collect_windows_usage:
+          schema: samurai.windows_program_usage/v1
+          binding: "{{ windows_program_usage_request }}"
+          captured_at: "{{ now(utc=True, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+          observation: >-
+            {{ inventory_collect_windows_program_raw.stdout | from_json
+               if inventory_collect_windows_program_raw.rc | default(1) == 0 else _unavailable }}
+      no_log: true
+
+    - name: "[inventory_collect] Attach the Windows measurement and digest"
+      vars:
+        _usage: "{{ inventory_collect_windows_usage }}"
+      ansible.builtin.set_fact:
+        ansible_facts: >-
+          {{ ansible_facts | combine({'samurai_windows_program_usage': _usage | combine({
+            'sha256': _usage | to_json(ensure_ascii=True, sort_keys=True, separators=[',', ':']) | hash('sha256')
+          })}) }}
+      no_log: true
+  rescue:
+    - name: "[inventory_collect] Keep the other observations when the Windows program collection fails"
+      ansible.builtin.set_fact:
+        ansible_facts: "{{ ansible_facts | combine({'samurai_windows_program_usage': {'status': 'unavailable'}}) }}"
+      no_log: true
+  tags: [inventory_collect, collect]
