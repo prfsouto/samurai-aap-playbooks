@@ -227,3 +227,8 @@
   ansible.builtin.include_tasks: observe_winrm_https.yml
   when: (ansible_connection | default('')) == 'samurai_winrm'
   tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Measure WinRM independently of the Windows SSH transport"
+  ansible.builtin.include_tasks: observe_ssh_winrm_https.yml
+  when: (ansible_connection | default('')) == 'ssh'
+  tags: [inventory_collect, collect, functional]

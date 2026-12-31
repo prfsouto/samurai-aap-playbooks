@@ -1,0 +1,58 @@
+---
+- name: "[inventory_collect] Read the optional private WinRM endpoint over the authorized SSH session"
+  tags: [inventory_collect, collect, functional]
+  block:
+    - name: "[inventory_collect] Require the verified host and transport used by this inventory"
+      ansible.builtin.assert:
+        that:
+          - ansible_connection == 'ssh'
+          - (target_connection_type | default('ssh')) == 'ssh'
+          - ansible_shell_type == 'powershell'
+          - ansible_host == target_host
+          - inventory_collect_functional.ssh_ok is sameas true
+          - inventory_collect_functional.winrm_tls_pinned is sameas false
+          - inventory_collect_ssh_winrm_guest is undefined
+          - inventory_collect_ssh_winrm_checked is undefined
+        quiet: true
+
+    - name: "[inventory_collect] Read EC2 identity and the Windows listener list without changes"
+      ansible.windows.win_powershell:
+        script: |
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+          {{ lookup('ansible.builtin.file', role_path ~ '/files/observe_ssh_winrm_https.ps1') }}
+        depth: 4
+        error_action: stop
+      register: inventory_collect_ssh_winrm_guest
+      changed_when: false
+      ignore_unreachable: true
+      no_log: true
+
+    - name: "[inventory_collect] Confirm the listener result belongs to the requested endpoint"
+      ansible.builtin.assert:
+        that:
+          - inventory_collect_ssh_winrm_guest is reachable
+          - inventory_collect_ssh_winrm_guest.result is mapping
+          - inventory_collect_ssh_winrm_guest.result.private_ip == target_host
+          - inventory_collect_ssh_winrm_guest.result.present is boolean
+        quiet: true
+
+    - name: "[inventory_collect] Check the public leaf and WSMan from the controller without login"
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ role_path }}/files/observe_ssh_winrm_https.py"]
+        stdin: >-
+          {{ {'guest': inventory_collect_ssh_winrm_guest.result, 'address': target_host} | to_json }}
+      delegate_to: localhost
+      register: inventory_collect_ssh_winrm_checked
+      changed_when: false
+      no_log: true
+
+    - name: "[inventory_collect] Report the observation without granting WinRM trust"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'winrm_https': inventory_collect_ssh_winrm_checked.stdout | from_json}) }}
+  rescue:
+    - name: "[inventory_collect] Preserve the SSH reading when WinRM could not be established"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'winrm_https': {
+              'schema': 'samurai.windows_winrm_observation/v1', 'status': 'unavailable'}}) }}
