@@ -9,6 +9,7 @@ if (Compare-Object @($physicalDisks.Index | Sort-Object) @($disks.Number | Sort-
 }
 $partitions = @(Get-Partition)
 $volumes = @(Get-Volume)
+$msrType = 'e3c9e316-0b5c-4db8-817d-f92df00215ae'
 $observed = @(
     foreach ($disk in $disks) {
         if ($disk.IsReadOnly -isnot [bool] -or $disk.IsOffline -isnot [bool]) {
@@ -29,11 +30,17 @@ $observed = @(
             clustered = [bool]$disk.IsClustered
             partitions = @(
                 foreach ($partition in @($partitions | Where-Object DiskNumber -eq $disk.Number)) {
-                    if ($partition.IsReadOnly -isnot [bool]) {
-                        throw 'Windows partition access mode was not observed.'
-                    }
                     $accessPaths = @($partition.AccessPaths | Where-Object { $_ })
-                    [pscustomobject]@{
+                    $location = "disk $($disk.Number), partition $($partition.PartitionNumber)"
+                    $reserved = ([string]$partition.GptType).Trim('{}') -eq $msrType
+                    if ($reserved -and ($disk.PartitionStyle -ne 'GPT' -or $accessPaths.Count -or
+                        ($partition.DriveLetter -and $partition.DriveLetter -ne [char]0))) {
+                        throw "Invalid Microsoft reserved partition ($location)."
+                    }
+                    if ($partition.IsReadOnly -isnot [bool] -and !($reserved -and $null -eq $partition.IsReadOnly)) {
+                        throw "Windows partition access mode was not observed ($location)."
+                    }
+                    $observation = [ordered]@{
                         number = [int]$partition.PartitionNumber
                         is_read_only = $partition.IsReadOnly
                         guid = [string]$partition.Guid
@@ -49,6 +56,8 @@ $observed = @(
                             }
                         )
                     }
+                    if ($reserved) { $observation.gpt_type = $msrType }
+                    [pscustomobject]$observation
                 }
             )
         }
