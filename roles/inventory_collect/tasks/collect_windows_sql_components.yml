@@ -1,0 +1,49 @@
+---
+- name: "[inventory_collect] Verify the fixed MSI reader and its SQL and program observations"
+  ansible.builtin.assert:
+    that:
+      - inventory_collect_sql_owner_raw is undefined and _sql_ownership is undefined
+      - ansible_facts.samurai_windows_sql_components is undefined
+      - lookup('ansible.builtin.file', role_path ~ '/files/collect_windows_sql_components.ps1') | hash('sha256') == windows_sql_component_reader_sha256
+      - ansible_facts.samurai_windows_sql.binding == windows_sql_inventory_request
+      - ansible_facts.samurai_windows_program_usage.binding == windows_program_usage_request
+      - inventory_collect_functional.windows_management.binding == windows_program_usage_request
+      - windows_sql_inventory_request.collection_run_id == windows_program_usage_request.collection_run_id
+      - windows_sql_inventory_request.managed_server_id == windows_program_usage_request.managed_server_id
+      - windows_sql_inventory_request.organization_id == windows_program_usage_request.organization_id
+      - windows_sql_inventory_request.samurai_execution_id == windows_program_usage_request.samurai_execution_id
+      - windows_sql_inventory_request.host_ref == windows_program_usage_request.target_host | hash('sha256')
+      - windows_sql_inventory_request.instance_ref == windows_program_usage_request.instance_id | hash('sha256')
+    quiet: true
+  no_log: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Read the SQL instance registry and Windows Installer metadata"
+  block:
+    - name: Observe the products and installed features without starting any installer
+      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path ~ '/files/collect_windows_sql_components.ps1') }}"
+      register: inventory_collect_sql_owner_raw
+      changed_when: false
+      timeout: 90
+      no_log: true
+    - name: Bind the observation to the same SQL and program inventory
+      vars:
+        _sql_ownership:
+          schema: samurai.windows_sql_components/v1
+          binding: "{{ windows_sql_inventory_request }}"
+          collector_sha256: "{{ windows_sql_component_reader_sha256 }}"
+          inventory_sha256: "{{ ansible_facts.samurai_windows_sql.sha256 }}"
+          usage_sha256: "{{ ansible_facts.samurai_windows_program_usage.sha256 }}"
+          observation: "{{ inventory_collect_sql_owner_raw.stdout | from_json }}"
+      ansible.builtin.set_fact:
+        ansible_facts: >-
+          {{ ansible_facts | combine({'samurai_windows_sql_components': _sql_ownership | combine({
+             'sha256': _sql_ownership | to_json(ensure_ascii=True, sort_keys=True, separators=[',', ':']) | hash('sha256')
+          })}) }}
+      no_log: true
+  rescue:
+    - name: Preserve the other inventory without attributing SQL ownership
+      ansible.builtin.set_fact:
+        ansible_facts: "{{ ansible_facts | combine({'samurai_windows_sql_components': {'status': 'unavailable'}}) }}"
+      no_log: true
+  tags: [inventory_collect, collect, functional]
