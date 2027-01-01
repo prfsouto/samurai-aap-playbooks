@@ -50,6 +50,21 @@ function Get-IisFilterShape($Value) {
     return 'value'
 }
 
+function Get-IisTunnelStatus($Rule) {
+    $properties = $Rule.CimInstanceProperties
+    if ($null -eq $properties) { return 'unmeasured' }
+    $primary = $properties['PrimaryStatus'].Value
+    $reasons = $properties['EnforcementStatus'].Value
+    # NetSecurity projects CIM status 2 as Inactive. Only reason 8 proves an empty local port set.
+    if ($primary -isnot [uint16] -or $primary -ne 2 -or [string]$Rule.PrimaryStatus -ne 'Inactive') {
+        return 'not_inactive'
+    }
+    if ($reasons -isnot [uint16[]] -or $reasons.Length -ne 1) { return 'inactive_ambiguous' }
+    if ($reasons[0] -eq 8) { return 'no_local_port' }
+    if ($reasons[0] -le 23) { return "inactive_reason_$($reasons[0])" }
+    return 'inactive_other'
+}
+
 function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDictionary]$Diagnostic) {
     $ports = @(Get-IisTcpPorts $Sites)
     $names = @('Domain','Private','Public')
@@ -71,6 +86,7 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
     if (!$active.Count -or @($active | Where-Object { $_ -notin $names }).Count) { throw 'Missing IIS network profile' }
     $rows = @{}
     $tunnelKeys = @{}
+    $unboundTunnels = 0
     foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore -Direction Inbound -Enabled True -ErrorAction Stop)) {
         $filter = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
         if (!$filter.Protocol) { throw 'Missing firewall port filter' }
@@ -101,7 +117,11 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
         if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded')) {
             $failed.origin = Get-IisFilterShape $rule.PolicyStoreSourceType
         }
-        if ($rule.PrimaryStatus -ne 'OK') { $failed.status = Get-IisFilterShape $rule.PrimaryStatus }
+        if ($rule.PrimaryStatus -ne 'OK') {
+            $status = if ($tunnel) { Get-IisTunnelStatus $rule } else { Get-IisFilterShape $rule.PrimaryStatus }
+            if ($tunnel -and $status -eq 'no_local_port') { $unboundTunnels++ }
+            else { $failed.status = $status }
+        }
         if ($rule.Action -ne 'Allow') { $failed.action = Get-IisFilterShape $rule.Action }
         if ($filter.Protocol -notin @('TCP','6')) { $failed.protocol = Get-IisFilterShape $filter.Protocol }
         if (!$tunnel -and [string]$filter.LocalPort -notmatch '^\d+$') { $failed.local_port = Get-IisFilterShape $filter.LocalPort }
@@ -161,6 +181,7 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
             }
         }
     }
+    if ($null -ne $Diagnostic -and $unboundTunnels) { $Diagnostic.unbound_tunnels = $unboundTunnels }
     return [ordered]@{active_profiles=$active; rules=@($rows.Keys | Sort-Object | ForEach-Object { $rows[$_] })}
 }
 
