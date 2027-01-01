@@ -61,6 +61,7 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply) {
     } | Sort-Object -Unique)
     if (!$active.Count -or @($active | Where-Object { $_ -notin $names }).Count) { throw 'Missing IIS network profile' }
     $rows = @{}
+    $tunnelKeys = @{}
     foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore -Direction Inbound -Enabled True -ErrorAction Stop)) {
         $filter = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
         if (!$filter.Protocol) { throw 'Missing firewall port filter' }
@@ -81,13 +82,15 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply) {
         $app = $rule | Get-NetFirewallApplicationFilter -ErrorAction Stop
         if (!$service -or !$app.Program) { throw 'Missing firewall service or application filter' }
         if ($service -notin @('Any','HTTP','W3SVC') -or $app.Program -notin @('Any','System')) { continue }
+        $tunnel = $app.Program -eq 'System' -and $service -eq 'Any' -and
+            !@($filter.LocalPort | Where-Object { $_ -notin @('IPTLSIn','IPHTTPSIn') }).Count
         $address = $rule | Get-NetFirewallAddressFilter -ErrorAction Stop
         $interface = $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop
         $kind = $rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop
         $security = $rule | Get-NetFirewallSecurityFilter -ErrorAction Stop
         if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded') -or
             $rule.PrimaryStatus -ne 'OK' -or $rule.Action -ne 'Allow' -or $filter.Protocol -notin @('TCP','6') -or
-            [string]$filter.LocalPort -notmatch '^\d+$' -or [string]$filter.RemotePort -ne 'Any' -or
+            (!$tunnel -and [string]$filter.LocalPort -notmatch '^\d+$') -or [string]$filter.RemotePort -ne 'Any' -or
             [string]$address.LocalAddress -ne 'Any' -or !$address.RemoteAddress -or
             ($app.Package -and $app.Package -ne 'Any') -or $rule.EdgeTraversalPolicy -ne 'Block' -or
             ($rule.Platform -and [string]$rule.Platform -ne 'Any') -or $rule.PolicyAppId -or $rule.RemoteDynamicKeywordAddresses -or
@@ -102,9 +105,18 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply) {
         if (!$scope.Count -or @($scope | Where-Object { $_ -notin $names }).Count) { throw 'Invalid firewall profile' }
         $readers = @($address.RemoteAddress | ForEach-Object { Get-IisReader $_ } | Sort-Object -Unique)
         if (!$readers.Count -or ($readers.Count -gt 1 -and 'Any' -in $readers)) { throw 'Ambiguous IIS readers' }
-        $entry = [ordered]@{origin=[string]$rule.PolicyStoreSourceType; port=[int][string]$filter.LocalPort; profiles=$scope; program=[string]$app.Program
-                            service=[string]$service; readers=$readers}
-        $rows[(Get-IisRuleKey $entry)] = $entry
+        # An inbound tunnel could use any binding. Require an identical explicit grant on every IIS port.
+        $targets = if ($tunnel) { $ports } else { [int][string]$filter.LocalPort }
+        foreach ($target in $targets) {
+            $entry = [ordered]@{origin=[string]$rule.PolicyStoreSourceType; port=$target; profiles=$scope
+                                program=[string]$app.Program; service=[string]$service; readers=$readers}
+            $key = Get-IisRuleKey $entry
+            if ($tunnel) { $tunnelKeys[$key] = $true }
+            else { $rows[$key] = $entry }
+        }
+    }
+    foreach ($key in $tunnelKeys.Keys) {
+        if (!$rows.ContainsKey($key)) { throw 'IIS cannot prove the scope of an inbound tunnel rule' }
     }
     if (!$BeforeApply) {
         foreach ($port in $ports) {
