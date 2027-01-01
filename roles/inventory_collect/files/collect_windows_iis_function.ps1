@@ -404,6 +404,9 @@ try {
             throw 'IIS configuration changed while collecting'
         }
         $result.configuration = $configuration
+        if ($firewallDiagnostic.unbound_tunnels) {
+            $result.firewall_unbound_tunnels = [int]$firewallDiagnostic.unbound_tunnels
+        }
         # Preserve the existing static-site observation for references frozen before this collection.
         $result.sites = @(foreach ($site in $configuration.sites) {
             [ordered]@{
@@ -439,6 +442,6 @@ try {
     $result.observation_state = 'unavailable'
     $result.error = $_.Exception.GetType().Name
     $result.error_line = [int]$_.InvocationInfo.ScriptLineNumber
-    if ($firewallDiagnostic.Count) { $result.firewall_failure = $firewallDiagnostic }
+    if ($firewallDiagnostic.rejected) { $result.firewall_failure = $firewallDiagnostic }
 }
 $result | ConvertTo-Json -Depth 12 -Compress
