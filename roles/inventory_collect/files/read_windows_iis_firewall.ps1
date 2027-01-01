@@ -50,7 +50,21 @@ function Get-IisFilterShape($Value) {
     return 'value'
 }
 
-function Get-IisTunnelStatus($Rule) {
+function Test-IisInactiveProfile($Rule, [string[]]$ActiveProfiles) {
+    if ($null -eq $Rule.CimInstanceProperties) { return $false }
+    $mask = $Rule.CimInstanceProperties['Profiles'].Value
+    if ($mask -isnot [uint16] -or $mask -gt 7 -or !$ActiveProfiles.Count) { return $false }
+    # MSFT_NetFirewallRule.Profiles uses zero for Any and one bit per network profile.
+    $bits = [ordered]@{Domain=1; Private=2; Public=4}
+    $scope = @(foreach ($name in $bits.Keys) { if (!$mask -or ($mask -band $bits[$name])) { $name } })
+    $projected = @(([string]$Rule.Profile) -split ',\s*' | Sort-Object -Unique)
+    if ([string]$Rule.Profile -eq 'Any') { $projected = @($bits.Keys) }
+    return (($scope -join ',') -eq ($projected -join ',') -and
+        !@($ActiveProfiles | Where-Object { $_ -notin $scope }).Count -and
+        @($scope | Where-Object { $_ -notin $ActiveProfiles }).Count -gt 0)
+}
+
+function Get-IisTunnelStatus($Rule, [string[]]$ActiveProfiles) {
     $properties = $Rule.CimInstanceProperties
     if ($null -eq $properties) { return 'unmeasured' }
     $primary = $properties['PrimaryStatus'].Value
@@ -59,7 +73,12 @@ function Get-IisTunnelStatus($Rule) {
     if ($primary -isnot [uint16] -or $primary -ne 2 -or [string]$Rule.PrimaryStatus -ne 'Inactive') {
         return 'not_inactive'
     }
-    if ($reasons -isnot [uint16[]] -or $reasons.Length -ne 1) { return 'inactive_ambiguous' }
+    if ($reasons -isnot [uint16[]]) { return 'inactive_ambiguous' }
+    # MS-FASP 2.2.27 reports reasons for the rule without assigning positions to profiles.
+    if ($reasons.Length -eq 2 -and $reasons -contains 5 -and $reasons -contains 8 -and
+        [string]$properties['EnforcementStatus'].CimType -eq 'UInt16Array' -and
+        (Test-IisInactiveProfile $Rule $ActiveProfiles)) { return 'no_local_port_with_inactive_profile' }
+    if ($reasons.Length -ne 1) { return 'inactive_ambiguous' }
     if ($reasons[0] -eq 8) { return 'no_local_port' }
     if ($reasons[0] -le 23) { return "inactive_reason_$($reasons[0])" }
     return 'inactive_other'
@@ -117,7 +136,9 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
     if (!$active.Count -or @($active | Where-Object { $_ -notin $names }).Count) { throw 'Missing IIS network profile' }
     $rows = @{}
     $tunnelKeys = @{}
+    $unverifiedProfiles = @{}
     $unboundTunnels = 0
+    $inactiveProfileTunnels = 0
     $refusedTunnels = @()
     foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore -Direction Inbound -Enabled True -ErrorAction Stop)) {
         $filter = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
@@ -146,12 +167,17 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
         $kind = $rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop
         $security = $rule | Get-NetFirewallSecurityFilter -ErrorAction Stop
         $failed = [ordered]@{}
+        $paired = $false
         if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded')) {
             $failed.origin = Get-IisFilterShape $rule.PolicyStoreSourceType
         }
         if ($rule.PrimaryStatus -ne 'OK') {
-            $status = if ($tunnel) { Get-IisTunnelStatus $rule } else { Get-IisFilterShape $rule.PrimaryStatus }
-            if ($tunnel -and $status -eq 'no_local_port') { $unboundTunnels++ }
+            $status = if ($tunnel) { Get-IisTunnelStatus $rule $active } else { Get-IisFilterShape $rule.PrimaryStatus }
+            if ($tunnel -and $status -eq 'no_local_port_with_inactive_profile') {
+                $paired = $true
+                $inactiveProfileTunnels++
+            }
+            elseif ($tunnel -and $status -eq 'no_local_port') { $unboundTunnels++ }
             else { $failed.status = $status }
         }
         if ($rule.Action -ne 'Allow') { $failed.action = Get-IisFilterShape $rule.Action }
@@ -201,11 +227,17 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
             $entry = [ordered]@{origin=[string]$rule.PolicyStoreSourceType; port=$target; profiles=$scope
                                 program=[string]$app.Program; service=[string]$service; readers=$readers}
             $key = Get-IisRuleKey $entry
-            if ($tunnel) { $tunnelKeys[$key] = $true }
-            else { $rows[$key] = $entry }
+            if ($tunnel) { $tunnelKeys[$key] = $paired -or $tunnelKeys[$key] }
+            else {
+                $rows[$key] = $entry
+                # A missing native mask can be displayed as Any by the NetSecurity formatter.
+                if (!(Test-IisInactiveProfile $rule $active)) { $unverifiedProfiles[$key] = $true }
+            }
         }
     }
-    $missing = @($tunnelKeys.Keys | Where-Object { !$rows.ContainsKey($_) })
+    $missing = @($tunnelKeys.Keys | Where-Object {
+        !$rows.ContainsKey($_) -or ($tunnelKeys[$_] -and $unverifiedProfiles.ContainsKey($_))
+    })
     if ($refusedTunnels.Count) {
         $Diagnostic.numeric_coverage = !$missing.Count
         throw 'IIS firewall has a blocking or unsupported rule'
@@ -221,7 +253,10 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
             }
         }
     }
-    if ($null -ne $Diagnostic -and $unboundTunnels) { $Diagnostic.unbound_tunnels = $unboundTunnels }
+    if ($null -ne $Diagnostic -and ($unboundTunnels + $inactiveProfileTunnels)) {
+        $Diagnostic.unbound_tunnels = $unboundTunnels + $inactiveProfileTunnels
+        if ($inactiveProfileTunnels) { $Diagnostic.inactive_profile_tunnels = $inactiveProfileTunnels }
+    }
     return [ordered]@{active_profiles=$active; rules=@($rows.Keys | Sort-Object | ForEach-Object { $rows[$_] })}
 }
 

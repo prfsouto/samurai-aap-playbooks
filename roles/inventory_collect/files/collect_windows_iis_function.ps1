@@ -407,6 +407,9 @@ try {
         if ($firewallDiagnostic.unbound_tunnels) {
             $result.firewall_unbound_tunnels = [int]$firewallDiagnostic.unbound_tunnels
         }
+        if ($firewallDiagnostic.inactive_profile_tunnels) {
+            $result.firewall_inactive_profile_tunnels = [int]$firewallDiagnostic.inactive_profile_tunnels
+        }
         # Preserve the existing static-site observation for references frozen before this collection.
         $result.sites = @(foreach ($site in $configuration.sites) {
             [ordered]@{
