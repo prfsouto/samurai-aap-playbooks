@@ -437,5 +437,6 @@ try {
 } catch {
     $result.observation_state = 'unavailable'
     $result.error = $_.Exception.GetType().Name
+    $result.error_line = [int]$_.InvocationInfo.ScriptLineNumber
 }
 $result | ConvertTo-Json -Depth 12 -Compress
