@@ -54,6 +54,12 @@
         ((target_shell_type | default('sh')) != 'powershell' and (target_connection_type | default('ssh')) == 'ssh')
         or (effective.inventory_collect_windows_storage is undefined and
             effective.inventory_collect_windows_iis_function is undefined and
+            effective.inventory_collect_win_services is undefined and
+            effective._iic_services is undefined and effective._iic_observed is undefined and
+            effective.inventory_collect_sql_read is undefined and
+            effective.inventory_collect_sql_observation is undefined and
+            effective.inventory_collect_sql_record is undefined and effective._sql_record is undefined and
+            effective.inventory_collect_facts_sha256 is undefined and
             effective.inventory_collect_functional is undefined and
             effective.inventory_collect_document is undefined and
             effective.inventory_collect_document_json is undefined)
