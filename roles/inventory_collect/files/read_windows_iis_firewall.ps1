@@ -65,6 +65,37 @@ function Get-IisTunnelStatus($Rule) {
     return 'inactive_other'
 }
 
+function Get-IisEnforcementEvidence($Rule, $ActiveProfiles) {
+    $properties = $Rule.CimInstanceProperties
+    $primary = $field = $null
+    if ($null -ne $properties) {
+        $primary = $properties['PrimaryStatus'].Value
+        $field = $properties['EnforcementStatus']
+    }
+    $raw = $field.Value
+    $profiles = @(([string]$Rule.Profile) -split ',\s*' | Sort-Object -Unique)
+    if ($profiles.Count -eq 1 -and $profiles[0] -eq 'Any') { $profiles = @('Domain','Private','Public') }
+    if (@($profiles | Where-Object { $_ -notin @('Domain','Private','Public') }).Count) { $profiles = @() }
+    $proof = [ordered]@{
+        primary = if ($primary -is [uint16] -and $primary -le 3) { [int]$primary } else { $null }
+        field = if ($null -eq $field) { 'absent' } elseif ([string]$field.CimType -eq 'UInt16Array') { 'uint16_array' } else { 'other' }
+        shape = 'other'; count = $null; codes = @()
+        rule_profiles = $profiles; active_profiles = @($ActiveProfiles)
+    }
+    # MS-FASP 2.2.28 bounds the native vector at 100 and does not assign reasons to profiles by index.
+    if ($null -eq $field) { $proof.shape = 'absent' }
+    elseif ($null -eq $raw) { $proof.shape = 'null' }
+    elseif ($raw -is [uint16[]]) {
+        $proof.count = $raw.Length
+        if ($raw.Length -gt 100) { $proof.shape = 'oversized' }
+        else {
+            $proof.shape = 'vector'
+            $proof.codes = @(foreach ($code in $raw) { if ($code -le 24) { [int]$code } else { -1 } })
+        }
+    }
+    return $proof
+}
+
 function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDictionary]$Diagnostic) {
     $ports = @(Get-IisTcpPorts $Sites)
     $names = @('Domain','Private','Public')
@@ -87,6 +118,7 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
     $rows = @{}
     $tunnelKeys = @{}
     $unboundTunnels = 0
+    $refusedTunnels = @()
     foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore -Direction Inbound -Enabled True -ErrorAction Stop)) {
         $filter = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
         if (!$filter.Protocol) { throw 'Missing firewall port filter' }
@@ -151,7 +183,12 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
                     elseif ([string]$filter.LocalPort -eq 'Any') { 'any' }
                     else { 'symbolic' }
             }
-            throw 'IIS firewall has a blocking or unsupported rule'
+            if (!$tunnel -or $null -eq $Diagnostic -or !$failed.status -or $failed.Count -ne 1 -or $refusedTunnels.Count -ge 32) {
+                throw 'IIS firewall has a blocking or unsupported rule'
+            }
+            # Complete the independent numeric check for diagnostics only. The refusal is unconditional.
+            $refusedTunnels += Get-IisEnforcementEvidence $rule $active
+            $Diagnostic.enforcement = $refusedTunnels
         }
         $scope = @(([string]$rule.Profile) -split ',\s*' | Sort-Object -Unique)
         if ([string]$rule.Profile -eq 'Any') { $scope = $names }
@@ -168,9 +205,12 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
             else { $rows[$key] = $entry }
         }
     }
-    foreach ($key in $tunnelKeys.Keys) {
-        if (!$rows.ContainsKey($key)) { throw 'IIS cannot prove the scope of an inbound tunnel rule' }
+    $missing = @($tunnelKeys.Keys | Where-Object { !$rows.ContainsKey($_) })
+    if ($refusedTunnels.Count) {
+        $Diagnostic.numeric_coverage = !$missing.Count
+        throw 'IIS firewall has a blocking or unsupported rule'
     }
+    if ($missing.Count) { throw 'IIS cannot prove the scope of an inbound tunnel rule' }
     if (!$BeforeApply) {
         foreach ($port in $ports) {
             Assert-IisListener $port
