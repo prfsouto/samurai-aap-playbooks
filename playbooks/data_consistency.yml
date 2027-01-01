@@ -168,6 +168,7 @@
         path: "{{ playbook_dir }}/files/samurai_windows_source_preflight.ps1"
         depth: 8
         parameters:
+          AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
           CommandJson: "{{ samurai_consistency_command | to_json }}"
         error_action: stop
       register: windows_consistency_result
