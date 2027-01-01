@@ -139,7 +139,7 @@ function Convert-SqlFiles($Before, $After, $Mounts, [string]$ServiceRef) {
     }
 }
 
-function Read-SqlInstance($Service) {
+function Read-SqlInstance($Service, $Observation) {
     $name = $Service.Name.ToUpperInvariant()
     $instance = if ($name -eq 'MSSQLSERVER') { '' } else { $name.Substring(6) }
     $result = [ordered]@{
@@ -203,6 +203,9 @@ SELECT SERVERPROPERTY('ProcessID') AS process_id, SERVERPROPERTY('InstanceName')
         $after = @(Read-SqlFileSample $session)
         $second = [DateTimeOffset]::UtcNow.ToString('o')
         $files = @(Convert-SqlFiles $before $after $mounts $result.service_ref)
+        if ($files.volume_ref -and !$Observation.Contains('system_drive_ref')) {
+            $Observation.system_drive_ref = Get-SqlSystemDriveRef
+        }
         $metadata.files = $files
         $metadata.first_read = $first
         $metadata.second_read = $second
@@ -223,12 +226,7 @@ try {
     $services = @(Get-CimInstance -ClassName Win32_Service -Property Name,State,ProcessId -OperationTimeoutSec 6 -ErrorAction Stop |
         Where-Object { $_.Name -match '^MSSQL(SERVER|\$.+)$' } | Sort-Object Name)
     if ($services.Count -gt 50) { throw 'instance_limit' }
-    $observed = [ordered]@{
-        discovery = 'observed'
-        instances = @(foreach ($service in $services) { Read-SqlInstance $service })
-    }
-    if ($observed.instances.metadata.files.volume_ref) {
-        $observed.system_drive_ref = Get-SqlSystemDriveRef
-    }
+    $observed = [ordered]@{discovery='observed'; instances=@()}
+    $observed.instances = @(foreach ($service in $services) { Read-SqlInstance $service $observed })
 } catch { $observed = [ordered]@{discovery='unavailable'; instances=@()} }
 $observed | ConvertTo-Json -Depth 9 -Compress
