@@ -68,17 +68,42 @@ ORDER BY f.database_id, f.file_id
 '@
 }
 
+function Get-SqlSystemDriveRef {
+    try {
+        Assert-SqlBudget
+        $systems = @(Get-CimInstance -ClassName Win32_OperatingSystem -Property SystemDrive -OperationTimeoutSec 6 -ErrorAction Stop)
+        if ($systems.Count -eq 1 -and $systems[0].SystemDrive -match '^[A-Z]:\z') {
+            return Get-SqlReference ($systems[0].SystemDrive.ToUpperInvariant() + '\')
+        }
+    } catch { return $null }
+    return $null
+}
+
 function Get-SqlMounts {
     Assert-SqlBudget
-    $partitions = Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Partition -Property Guid,AccessPaths -OperationTimeoutSec 6 -ErrorAction Stop
+    $partitions = Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Partition -Property Guid,AccessPaths,MbrType -OperationTimeoutSec 6 -ErrorAction Stop
     foreach ($partition in $partitions) {
         Assert-SqlBudget
         $guid = ([string]$partition.Guid).Trim('{}').ToLowerInvariant()
-        if (!$guid) { continue }
+        $partitionRef = if ($guid) { Get-SqlReference $guid } else { $null }
+        $volumeRef = $null
+        if (!$guid -and $partition.MbrType -eq 7) {
+            $links = @($partition.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })
+            if ($links.Count -eq 1 -and $links[0] -match '^\\\\\?\\Volume\{([0-9a-f-]{36})\}\\\z') {
+                $id = [guid]::Empty
+                if ([guid]::TryParseExact($Matches[1], 'D', [ref]$id) -and $id -ne [guid]::Empty) {
+                    $volumeRef = Get-SqlReference ('volume:' + $id.ToString('D'))
+                }
+            }
+        }
         foreach ($access in $partition.AccessPaths) {
             if ($access -notmatch '^[A-Za-z]:\\') { continue }
             $root = ([string]$access).TrimEnd('\').ToUpperInvariant() + '\'
-            [pscustomobject]@{ Path=$root; Partition=Get-SqlReference $guid; Mount=Get-SqlReference $root }
+            # Keep an unverified child mount in the lookup so it cannot inherit the parent volume.
+            [pscustomobject]@{
+                Path=$root; Partition=$partitionRef; Volume=$volumeRef
+                Mount=if ($partitionRef -or $volumeRef) { Get-SqlReference $root } else { $null }
+            }
         }
     }
 }
@@ -99,7 +124,7 @@ function Convert-SqlFiles($Before, $After, $Mounts, [string]$ServiceRef) {
         if ($matchesByDepth.Count -eq 1 -or ($matchesByDepth.Count -gt 1 -and
             $matchesByDepth[0].Path.Length -gt $matchesByDepth[1].Path.Length)) { $mount = $matchesByDepth[0] }
         $database = Get-SqlReference "$ServiceRef|$($file.database_id)"
-        [ordered]@{
+        $record = [ordered]@{
             database_ref = $database
             file_ref = Get-SqlReference "$database|$($file.file_id)|$path"
             scope = if ($file.database_id -le 4) { 'system' } else { 'user' }
@@ -109,10 +134,12 @@ function Convert-SqlFiles($Before, $After, $Mounts, [string]$ServiceRef) {
             writes_before = $file.num_of_writes
             writes_after = $second.num_of_writes
         }
+        if ($mount.Volume) { $record.volume_ref = $mount.Volume }
+        $record
     }
 }
 
-function Read-SqlInstance($Service) {
+function Read-SqlInstance($Service, $Observation) {
     $name = $Service.Name.ToUpperInvariant()
     $instance = if ($name -eq 'MSSQLSERVER') { '' } else { $name.Substring(6) }
     $result = [ordered]@{
@@ -176,6 +203,9 @@ SELECT SERVERPROPERTY('ProcessID') AS process_id, SERVERPROPERTY('InstanceName')
         $after = @(Read-SqlFileSample $session)
         $second = [DateTimeOffset]::UtcNow.ToString('o')
         $files = @(Convert-SqlFiles $before $after $mounts $result.service_ref)
+        if ($files.volume_ref -and !$Observation.Contains('system_drive_ref')) {
+            $Observation.system_drive_ref = Get-SqlSystemDriveRef
+        }
         $metadata.files = $files
         $metadata.first_read = $first
         $metadata.second_read = $second
@@ -196,9 +226,7 @@ try {
     $services = @(Get-CimInstance -ClassName Win32_Service -Property Name,State,ProcessId -OperationTimeoutSec 6 -ErrorAction Stop |
         Where-Object { $_.Name -match '^MSSQL(SERVER|\$.+)$' } | Sort-Object Name)
     if ($services.Count -gt 50) { throw 'instance_limit' }
-    $observed = [ordered]@{
-        discovery = 'observed'
-        instances = @(foreach ($service in $services) { Read-SqlInstance $service })
-    }
+    $observed = [ordered]@{discovery='observed'; instances=@()}
+    $observed.instances = @(foreach ($service in $services) { Read-SqlInstance $service $observed })
 } catch { $observed = [ordered]@{discovery='unavailable'; instances=@()} }
 $observed | ConvertTo-Json -Depth 9 -Compress
