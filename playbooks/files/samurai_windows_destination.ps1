@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([Parameter(Mandatory = $true)][string]$CommandJson)
+param(
+    [Parameter(Mandatory = $true)][string]$CommandJson,
+    [Parameter(Mandatory = $true)][string[]]$AllowedBuilds
+)
 
 $ErrorActionPreference = 'Stop'
 $Ansible.Changed = $false
@@ -21,7 +24,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Candidate disk isolation requires an elevated Administrator token.'
 }
 $os = Get-CimInstance Win32_OperatingSystem
-if ([int]$os.ProductType -ne 3 -or [int]$os.BuildNumber -lt 20348) {
+if ([int]$os.ProductType -ne 3 -or [string]$os.BuildNumber -cnotin $AllowedBuilds) {
     throw 'Candidate disk isolation requires a supported Windows Server guest.'
 }
 

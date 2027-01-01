@@ -77,6 +77,7 @@
         path: "{{ playbook_dir }}/files/samurai_windows_destination.ps1"
         depth: 8
         parameters:
+          AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
           CommandJson: "{{ {'organization_id': organization_id | int, 'provider': samurai_destination_provider, 'instance_id': replacement.instance_id, 'bindings': data_sync_destination_bindings | selectattr('destination_volume_stable_id', 'equalto', data_sync_destination_volume_id) | list, 'action': 'write'} | to_json }}"
         error_action: stop
       register: data_sync_windows_write_guard
@@ -131,6 +132,7 @@
         path: "{{ playbook_dir }}/files/samurai_windows_destination.ps1"
         depth: 8
         parameters:
+          AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
           CommandJson: "{{ {'organization_id': organization_id | int, 'provider': samurai_destination_provider, 'instance_id': replacement.instance_id, 'bindings': data_sync_destination_bindings | selectattr('destination_volume_stable_id', 'equalto', data_sync_destination_volume_id) | list, 'action': 'protect'} | to_json }}"
         error_action: stop
       register: data_sync_windows_protect
