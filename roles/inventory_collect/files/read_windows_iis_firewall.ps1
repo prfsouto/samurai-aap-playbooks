@@ -51,6 +51,7 @@ function Get-IisFilterShape($Value) {
 }
 
 function Test-IisInactiveProfile($Rule, [string[]]$ActiveProfiles) {
+    if ($null -eq $Rule.CimInstanceProperties) { return $false }
     $mask = $Rule.CimInstanceProperties['Profiles'].Value
     if ($mask -isnot [uint16] -or $mask -gt 7 -or !$ActiveProfiles.Count) { return $false }
     # MSFT_NetFirewallRule.Profiles uses zero for Any and one bit per network profile.
@@ -135,6 +136,7 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
     if (!$active.Count -or @($active | Where-Object { $_ -notin $names }).Count) { throw 'Missing IIS network profile' }
     $rows = @{}
     $tunnelKeys = @{}
+    $unverifiedProfiles = @{}
     $unboundTunnels = 0
     $inactiveProfileTunnels = 0
     $refusedTunnels = @()
@@ -165,12 +167,16 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
         $kind = $rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop
         $security = $rule | Get-NetFirewallSecurityFilter -ErrorAction Stop
         $failed = [ordered]@{}
+        $paired = $false
         if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded')) {
             $failed.origin = Get-IisFilterShape $rule.PolicyStoreSourceType
         }
         if ($rule.PrimaryStatus -ne 'OK') {
             $status = if ($tunnel) { Get-IisTunnelStatus $rule $active } else { Get-IisFilterShape $rule.PrimaryStatus }
-            if ($tunnel -and $status -eq 'no_local_port_with_inactive_profile') { $inactiveProfileTunnels++ }
+            if ($tunnel -and $status -eq 'no_local_port_with_inactive_profile') {
+                $paired = $true
+                $inactiveProfileTunnels++
+            }
             elseif ($tunnel -and $status -eq 'no_local_port') { $unboundTunnels++ }
             else { $failed.status = $status }
         }
@@ -221,11 +227,17 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDic
             $entry = [ordered]@{origin=[string]$rule.PolicyStoreSourceType; port=$target; profiles=$scope
                                 program=[string]$app.Program; service=[string]$service; readers=$readers}
             $key = Get-IisRuleKey $entry
-            if ($tunnel) { $tunnelKeys[$key] = $true }
-            else { $rows[$key] = $entry }
+            if ($tunnel) { $tunnelKeys[$key] = $paired -or $tunnelKeys[$key] }
+            else {
+                $rows[$key] = $entry
+                # A missing native mask can be displayed as Any by the NetSecurity formatter.
+                if (!(Test-IisInactiveProfile $rule $active)) { $unverifiedProfiles[$key] = $true }
+            }
         }
     }
-    $missing = @($tunnelKeys.Keys | Where-Object { !$rows.ContainsKey($_) })
+    $missing = @($tunnelKeys.Keys | Where-Object {
+        !$rows.ContainsKey($_) -or ($tunnelKeys[$_] -and $unverifiedProfiles.ContainsKey($_))
+    })
     if ($refusedTunnels.Count) {
         $Diagnostic.numeric_coverage = !$missing.Count
         throw 'IIS firewall has a blocking or unsupported rule'
