@@ -33,7 +33,10 @@
     # `(X | default('') | trim) or Y`, never `default(Y)`.
     samurai_hostnames_raw: "{{ HOSTNAMES | default('') | string | trim }}"
     samurai_action_raw: "{{ (ACTION | default('') | string | trim) or 'Check' }}"
-    samurai_update_mode_raw: "{{ (UPDATE_MODE | default('') | string | trim) or 'all' }}"
+    samurai_packages_raw: "{{ PACKAGES | default('') | string | trim }}"
+    # #6808 — a blank UPDATE_MODE with PACKAGES means "these packages", never "all".
+    samurai_update_mode_raw: >-
+      {{ (UPDATE_MODE | default('') | string | trim) or ('packages' if samurai_packages_raw != '' else 'all') }}
     # Reboot has two sources. The SamurAI engine injects lowercase
     # `allow_reboot` (from job.allow_reboot) ONLY on the governed path, so
     # its presence means "the governed job decided this" and it WINS. The
@@ -53,10 +56,41 @@
         msg: "Invalid ACTION '{{ samurai_action_raw }}'. Allowed values: Check, Apply."
       when: samurai_action_raw not in ['Check', 'Apply']
 
-    - name: "Validate UPDATE_MODE is all or security"
+    - name: "Validate UPDATE_MODE is all, security or packages"
       ansible.builtin.fail:
-        msg: "Invalid UPDATE_MODE '{{ samurai_update_mode_raw }}'. Allowed values: all, security."
-      when: samurai_update_mode_raw not in ['all', 'security']
+        msg: "Invalid UPDATE_MODE '{{ samurai_update_mode_raw }}'. Allowed values: all, security, packages."
+      when: samurai_update_mode_raw not in ['all', 'security', 'packages']
+
+    - name: "Parse PACKAGES into a list (tolerant: space OR comma)"
+      ansible.builtin.set_fact:
+        samurai_target_packages: >-
+          {{ samurai_packages_raw.replace(',', ' ').split() | reject('equalto', '') | unique | list }}
+
+    - name: "Validate PACKAGES is provided when UPDATE_MODE=packages"
+      ansible.builtin.fail:
+        msg: >-
+          UPDATE_MODE=packages requires PACKAGES (comma or space-separated package names, e.g. "httpd").
+          It never falls back to a full update.
+      when:
+        - samurai_update_mode_raw == 'packages'
+        - samurai_target_packages | length == 0
+
+    - name: "Refuse PACKAGES with UPDATE_MODE all or security (the scope would widen)"
+      ansible.builtin.fail:
+        msg: >-
+          PACKAGES was provided with UPDATE_MODE={{ samurai_update_mode_raw }}. PACKAGES only applies to
+          UPDATE_MODE=packages; refusing to run a wider update than the package list asks for.
+      when:
+        - samurai_update_mode_raw != 'packages'
+        - samurai_packages_raw != ''
+
+    - name: "Reject PACKAGES entries that are not plain package names (scope guard)"
+      ansible.builtin.fail:
+        msg: >-
+          PACKAGES entry '{{ item }}' is not a plain package name. Globs, wildcards and
+          version specs are rejected: the update must name its packages explicitly.
+      loop: "{{ samurai_target_packages }}"
+      when: item is not match('^[A-Za-z0-9][A-Za-z0-9._+-]*$')
 
     - name: "Resolve ALLOW_REBOOT (governed lowercase allow_reboot wins over survey ALLOW_REBOOT)"
       ansible.builtin.set_fact:
@@ -97,6 +131,7 @@
         msg: >-
           Targets: {{ samurai_target_hosts | join(', ') }} | ACTION={{ samurai_action }} |
           UPDATE_MODE={{ samurai_update_mode }} |
+          PACKAGES={{ (samurai_target_packages | join(', ')) or 'not_applicable' }} |
           ALLOW_REBOOT={{ samurai_allow_reboot }} ({{ samurai_allow_reboot_source }})
 
 
@@ -111,10 +146,33 @@
   serial: "{{ SERIAL_BATCH | default(1) }}"
 
   vars:
-    # ACTION / UPDATE_MODE come from the facts play 1 published after
-    # validation, not from the raw extra-vars (blank survey answers, absence).
+    # ACTION falls back to the fact play 1 published after validation when the
+    # extra-var is absent.
     ACTION: "{{ hostvars['localhost']['samurai_action'] | default('Check') }}"
-    UPDATE_MODE: "{{ hostvars['localhost']['samurai_update_mode'] | default('all') }}"
+    # Distinct name: a play var called UPDATE_MODE is outranked by the extra
+    # var of the same name, so a blank survey answer reached the host as ''.
+    upd_update_mode: "{{ hostvars['localhost']['samurai_update_mode'] | default('all') }}"
+    # #6808 — only UPDATE_MODE=packages carries a list; empty in all/security.
+    upd_target_packages: "{{ hostvars['localhost']['samurai_target_packages'] | default([]) }}"
+    upd_target_missing: >-
+      {{ target_packages_before | default({}) | dict2items
+         | selectattr('value', 'equalto', 'not_installed') | map(attribute='key') | list }}
+    upd_target_unchanged: "{{ upd_target_packages | reject('in', packages_updated | default([])) | list }}"
+    # Installed version of each target, read from a `rpm -qa` listing
+    # (NAME|VERSION|RELEASE|ARCH lines in upd_rpm_lines).
+    upd_target_versions: >-
+      {%- set ns = namespace(out={}) -%}
+      {%- for name in upd_target_packages -%}
+      {%- set found = namespace(v=[]) -%}
+      {%- for line in upd_rpm_lines | default([]) -%}
+      {%- set f = line.split('|') -%}
+      {%- if f | length == 4 and f[0] == name -%}
+      {%- set found.v = found.v + [f[1] ~ '-' ~ f[2] ~ '.' ~ f[3]] -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set ns.out = ns.out | combine({name: (found.v | join(', ')) or 'not_installed'}) -%}
+      {%- endfor -%}
+      {{ ns.out }}
     EXCLUDE_PACKAGES_RAW: "{{ hostvars['localhost']['EXCLUDE_PACKAGES'] | default('') }}"
     # Resolved in play 1 (governed lowercase allow_reboot wins). Distinct
     # names: a play var called ALLOW_REBOOT is outranked by the extra var
@@ -393,13 +451,33 @@
             mode: '0640'
             content: "{{ pkgs_before.stdout }}\n"
 
+        # ---- #6808 target packages (UPDATE_MODE=packages) -----------------
+        - name: "Record the installed version of each target package (before)"
+          ansible.builtin.set_fact:
+            target_packages_before: "{{ upd_target_versions }}"
+          vars:
+            upd_rpm_lines: "{{ pkgs_before.stdout_lines }}"
+          when: upd_update_mode == 'packages'
+
+        - name: "Fail when a target package is not installed (UPDATE_MODE=packages never installs)"
+          ansible.builtin.fail:
+            msg: >-
+              Target package(s) not installed on {{ inventory_hostname }}: {{ upd_target_missing | join(', ') }}.
+              UPDATE_MODE=packages only updates packages that are already present, and
+              PACKAGES takes the package name alone, without version or architecture.
+          when:
+            - upd_update_mode == 'packages'
+            - upd_target_missing | length > 0
+
         # ---- updates available before ------------------------------------
         # #56 — the repo-bound tasks (check-update, update) are the long ones,
         # where a dropped SSH connection is likely. rescue does NOT catch an
         # unreachable host (and its `always` would not run), so these tasks
         # ignore it and the next task turns it into a normal failure.
+        # In UPDATE_MODE=packages the check is restricted to the target packages.
         - name: "Check available updates (before)"
-          ansible.builtin.command: "{{ pkg_manager }} -q check-update"
+          ansible.builtin.command:
+            argv: "{{ [pkg_manager, '-q', 'check-update'] + upd_target_packages }}"
           register: check_update_out
           changed_when: false
           failed_when: check_update_out.rc not in [0, 100]
@@ -604,8 +682,9 @@
             update_argv: >-
               {{
                 [pkg_manager, 'update', '-y']
-                + (['--security'] if UPDATE_MODE == 'security' else [])
+                + (['--security'] if upd_update_mode == 'security' else [])
                 + (exclude_packages_list | map('regex_replace', '^', '--exclude=') | list)
+                + upd_target_packages
               }}
           when: ACTION == 'Apply'
 
@@ -690,6 +769,26 @@
                 | map('split', '|') | map('first') | unique | list
               }}
           when: ACTION == 'Apply'
+
+        # ---- #6808 target packages (after) -------------------------------
+        - name: "Record the installed version of each target package (after)"
+          ansible.builtin.set_fact:
+            target_packages_after: "{{ upd_target_versions }}"
+          vars:
+            upd_rpm_lines: "{{ pkgs_after.stdout_lines }}"
+          when:
+            - ACTION == 'Apply'
+            - upd_update_mode == 'packages'
+
+        - name: "Warn about target packages the update did not change"
+          ansible.builtin.set_fact:
+            samurai_warnings: >-
+              {{ samurai_warnings + ['Target package(s) not updated on ' ~ inventory_hostname ~ ': '
+                 ~ (upd_target_unchanged | join(', ')) ~ '. No newer version was installed.'] }}
+          when:
+            - ACTION == 'Apply'
+            - upd_update_mode == 'packages'
+            - upd_target_unchanged | length > 0
 
         - name: "Write packages_diff.txt"
           ansible.builtin.copy:
@@ -1095,7 +1194,10 @@
               kernel_after: "{{ kernel_after_uname.stdout | default(ansible_kernel | default('unknown')) | trim }}"
               package_manager: "{{ pkg_manager | default('unknown') }}"
               action: "{{ ACTION }}"
-              update_mode: "{{ UPDATE_MODE }}"
+              update_mode: "{{ upd_update_mode }}"
+              target_packages: "{{ upd_target_packages }}"
+              target_packages_before: "{{ target_packages_before | default({}) }}"
+              target_packages_after: "{{ target_packages_after | default({}) }}"
               exclude_packages: "{{ exclude_packages_list }}"
               updates_available_before_count: "{{ updates_available_count | default(0) | int }}"
               packages_updated_count: "{{ (packages_updated | default([])) | length }}"
@@ -1188,6 +1290,7 @@
           playbook: "linux_yum_update_with_evidence"
           action: "{{ samurai_action | default('Check') }}"
           update_mode: "{{ samurai_update_mode | default('all') }}"
+          target_packages: "{{ samurai_target_packages | default([]) }}"
           status: "{{ consolidated_status }}"
           host_count: "{{ all_host_summaries | length }}"
           hosts: "{{ all_host_summaries }}"
