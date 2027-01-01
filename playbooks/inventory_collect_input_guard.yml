@@ -56,6 +56,7 @@
             effective.inventory_collect_windows_iis_function is undefined and
             effective.inventory_collect_win_services is undefined and
             effective._iic_services is undefined and effective._iic_observed is undefined and
+            effective.inventory_collect_sql_owner_raw is undefined and effective._sql_ownership is undefined and
             effective.inventory_collect_sql_read is undefined and
             effective.inventory_collect_sql_observation is undefined and
             effective.inventory_collect_sql_record is undefined and effective._sql_record is undefined and
