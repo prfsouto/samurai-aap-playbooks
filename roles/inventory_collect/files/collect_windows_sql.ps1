@@ -1,4 +1,14 @@
 $ErrorActionPreference = 'Stop'
+$sqlClock = [Diagnostics.Stopwatch]::StartNew()
+
+function Test-SqlBudget {
+    # Leave time for the last bounded call, cleanup, serialization and transport within the 90-second task.
+    return $sqlClock.Elapsed.TotalSeconds -lt 60
+}
+
+function Assert-SqlBudget {
+    if (!(Test-SqlBudget)) { throw 'budget_exhausted' }
+}
 
 function Get-SqlReference([string]$Value) {
     $hash = [Security.Cryptography.SHA256]::Create()
@@ -29,6 +39,7 @@ function Open-LocalSql([string]$Instance) {
 }
 
 function Read-SqlMetadata($Session, [string]$Query) {
+    Assert-SqlBudget
     $command = $Session.CreateCommand()
     try {
         $command.CommandText = $Query
@@ -36,6 +47,7 @@ function Read-SqlMetadata($Session, [string]$Query) {
         $reader = $command.ExecuteReader()
         try {
             while ($reader.Read()) {
+                Assert-SqlBudget
                 $row = @{}
                 for ($index = 0; $index -lt $reader.FieldCount; $index++) {
                     $row[$reader.GetName($index)] = if (!$reader.IsDBNull($index)) { $reader.GetValue($index) }
@@ -57,7 +69,10 @@ ORDER BY f.database_id, f.file_id
 }
 
 function Get-SqlMounts {
-    foreach ($partition in Get-Partition -ErrorAction Stop) {
+    Assert-SqlBudget
+    $partitions = Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Partition -Property Guid,AccessPaths -OperationTimeoutSec 6 -ErrorAction Stop
+    foreach ($partition in $partitions) {
+        Assert-SqlBudget
         $guid = ([string]$partition.Guid).Trim('{}').ToLowerInvariant()
         if (!$guid) { continue }
         foreach ($access in $partition.AccessPaths) {
@@ -71,6 +86,7 @@ function Get-SqlMounts {
 function Convert-SqlFiles($Before, $After, $Mounts, [string]$ServiceRef) {
     if (!$Before.Count -or $Before.Count -gt 4096 -or $Before.Count -ne $After.Count) { throw 'file_inventory_incomplete' }
     for ($i = 0; $i -lt $Before.Count; $i++) {
+        Assert-SqlBudget
         $file = $Before[$i]
         $second = $After[$i]
         if (!$file.physical_name -or $file.physical_name -cne $second.physical_name -or
@@ -112,6 +128,7 @@ function Read-SqlInstance($Service) {
     }
     $session = $null
     try {
+        Assert-SqlBudget
         $result.status = 'session_unavailable'
         $session = Open-LocalSql $instance
         $result.status = 'metadata_unavailable'
@@ -155,6 +172,7 @@ SELECT SERVERPROPERTY('ProcessID') AS process_id, SERVERPROPERTY('InstanceName')
         $before = @(Read-SqlFileSample $session)
         $first = [DateTimeOffset]::UtcNow.ToString('o')
         try { $mounts = @(Get-SqlMounts) } catch { $mounts = @() }
+        Assert-SqlBudget
         $after = @(Read-SqlFileSample $session)
         $second = [DateTimeOffset]::UtcNow.ToString('o')
         $files = @(Convert-SqlFiles $before $after $mounts $result.service_ref)
@@ -164,6 +182,10 @@ SELECT SERVERPROPERTY('ProcessID') AS process_id, SERVERPROPERTY('InstanceName')
         $result.status = 'observed'
     } catch {
         # Only the measurement stage leaves the host. Provider errors may contain instance names or paths.
+        if (!(Test-SqlBudget)) {
+            $result.status = 'budget_exhausted'
+            $result.metadata = $null
+        }
     } finally {
         if ($session) { $session.Dispose() }
     }
@@ -171,7 +193,7 @@ SELECT SERVERPROPERTY('ProcessID') AS process_id, SERVERPROPERTY('InstanceName')
 }
 
 try {
-    $services = @(Get-CimInstance Win32_Service -Property Name,State,ProcessId -ErrorAction Stop |
+    $services = @(Get-CimInstance -ClassName Win32_Service -Property Name,State,ProcessId -OperationTimeoutSec 6 -ErrorAction Stop |
         Where-Object { $_.Name -match '^MSSQL(SERVER|\$.+)$' } | Sort-Object Name)
     if ($services.Count -gt 50) { throw 'instance_limit' }
     $observed = [ordered]@{
