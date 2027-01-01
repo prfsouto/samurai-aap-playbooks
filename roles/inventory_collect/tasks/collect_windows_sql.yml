@@ -33,7 +33,10 @@
         (inventory_collect_schema == 'samurai.inventory_collect/v2' and managed_server_id is integer and collection_run_id is integer and
          windows_sql_inventory_request.managed_server_id == managed_server_id and
          windows_sql_inventory_request.collection_run_id == collection_run_id)
-      - lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') | hash('sha256') == windows_sql_inventory_request.collector_sha256
+      - >-
+        windows_sql_inventory_request.collector_sha256 in [
+          lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') | hash('sha256'),
+          lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql_v1.ps1') | hash('sha256')]
     quiet: true
   no_log: true
   tags: [inventory_collect, collect, functional]
@@ -58,7 +61,11 @@
       no_log: true
 
     - name: "[inventory_collect] Read instance metadata and I/O counters without application records"
-      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') }}"
+      ansible.windows.win_shell: >-
+        {{ lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1')
+           if windows_sql_inventory_request.collector_sha256 ==
+              lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') | hash('sha256')
+           else lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql_v1.ps1') }}
       register: inventory_collect_sql_read
       changed_when: false
       timeout: 90
