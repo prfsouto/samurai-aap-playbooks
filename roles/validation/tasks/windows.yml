@@ -4,11 +4,12 @@
     depth: 4
     script: |
       [CmdletBinding()]
-      param([int]$MinimumFreePercent, [string[]]$RequiredServices)
+      param([int]$MinimumFreePercent, [string[]]$RequiredServices,
+            [Parameter(Mandatory = $true)][string[]]$AllowedBuilds)
       $ErrorActionPreference = 'Stop'
       $Ansible.Changed = $false
       $os = Get-CimInstance Win32_OperatingSystem
-      if ([int]$os.ProductType -ne 3 -or [int]$os.BuildNumber -lt 20348) {
+      if ([int]$os.ProductType -ne 3 -or [string]$os.BuildNumber -cnotin $AllowedBuilds) {
         throw 'Candidate is not an approved Windows Server generation.'
       }
       $drive = [string]$os.SystemDrive
@@ -35,6 +36,7 @@
       $Ansible.Result = @{ validation_passed = $true; checks = $checks;
           measured_at = [DateTime]::UtcNow.ToString('o') }
     parameters:
+      AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
       MinimumFreePercent: "{{ validation_min_disk_free_pct | int }}"
       RequiredServices: "{{ validation_required_services }}"
     error_action: stop
