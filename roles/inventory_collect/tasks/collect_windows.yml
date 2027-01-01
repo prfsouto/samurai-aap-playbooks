@@ -246,6 +246,15 @@
   when: (ansible_connection | default('')) == 'samurai_winrm'
   tags: [inventory_collect, collect, functional]
 
+- name: "[inventory_collect] Observe SQL Server only on a managed Windows collection with a measured engine"
+  ansible.builtin.include_tasks: collect_windows_sql.yml
+  when:
+    - windows_sql_inventory_request is defined
+    - ansible_facts.services_collected | default(false) is true
+    - ansible_facts.service_inventory_status | default('') == 'observed'
+    - ansible_facts.services | default([]) | selectattr('Name', 'match', '(?i)^MSSQL(SERVER|[$].+)$') | list | length > 0
+  tags: [inventory_collect, collect, functional]
+
 - name: "[inventory_collect] Measure WinRM independently of the Windows SSH transport"
   ansible.builtin.include_tasks: observe_ssh_winrm_https.yml
   when: (ansible_connection | default('')) == 'ssh'

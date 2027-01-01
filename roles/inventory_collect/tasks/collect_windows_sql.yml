@@ -1,0 +1,97 @@
+---
+- name: "[inventory_collect] Verify the SQL reader and its managed collection before opening a local session"
+  ansible.builtin.assert:
+    that:
+      - ansible_connection in ['ssh', 'samurai_winrm']
+      - inventory_collect_sql_read is undefined and inventory_collect_sql_observation is undefined
+      - inventory_collect_sql_record is undefined and _sql_record is undefined
+      - ansible_facts.samurai_windows_sql is undefined
+      - windows_sql_inventory_request is mapping and windows_program_usage_request is mapping
+      - >-
+        windows_sql_inventory_request.keys() | sort == ['collection_run_id', 'collector_sha256', 'host_ref',
+          'instance_ref', 'managed_server_id', 'organization_id', 'samurai_execution_id']
+      - inventory_collect_target_host == target_host
+      - inventory_collect_organization_id == organization_id
+      - windows_program_usage_request.organization_id is integer
+      - windows_sql_inventory_request.organization_id is integer and windows_sql_inventory_request.organization_id > 0
+      - windows_sql_inventory_request.organization_id == (inventory_collect_organization_id | int)
+      - windows_sql_inventory_request.organization_id == windows_program_usage_request.organization_id
+      - windows_sql_inventory_request.samurai_execution_id == samurai_execution_id
+      - windows_program_usage_request.samurai_execution_id == samurai_execution_id
+      - windows_program_usage_request.target_host == inventory_collect_target_host
+      - windows_sql_inventory_request.host_ref == inventory_collect_target_host | hash('sha256')
+      - windows_sql_inventory_request.managed_server_id is integer and windows_sql_inventory_request.managed_server_id > 0
+      - windows_sql_inventory_request.collection_run_id is integer and windows_sql_inventory_request.collection_run_id > 0
+      - windows_program_usage_request.managed_server_id is integer and windows_program_usage_request.collection_run_id is integer
+      - windows_sql_inventory_request.managed_server_id == windows_program_usage_request.managed_server_id
+      - windows_sql_inventory_request.collection_run_id == windows_program_usage_request.collection_run_id
+      - >-
+        windows_sql_inventory_request.instance_ref ==
+        (windows_program_usage_request.instance_id | hash('sha256') if windows_program_usage_request.instance_id else none)
+      - >-
+        inventory_collect_schema == 'samurai.inventory_collect/v1' or
+        (inventory_collect_schema == 'samurai.inventory_collect/v2' and managed_server_id is integer and collection_run_id is integer and
+         windows_sql_inventory_request.managed_server_id == managed_server_id and
+         windows_sql_inventory_request.collection_run_id == collection_run_id)
+      - lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') | hash('sha256') == windows_sql_inventory_request.collector_sha256
+    quiet: true
+  no_log: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Measure SQL Server through the authenticated Windows session"
+  block:
+    - name: "[inventory_collect] Check the management observation on this connection"
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.samurai_windows_program_usage.binding == windows_program_usage_request
+          - inventory_collect_functional.windows_management.binding == windows_program_usage_request
+          - inventory_collect_functional.windows_management.connection == ansible_connection
+          - inventory_collect_functional.windows_management.reader_sha256 == windows_service_reader_sha256
+          - inventory_collect_functional.windows_management.reading.platform == 'Win32NT'
+          - inventory_collect_functional.windows_management.reading.ssh_host is sameas (ansible_connection == 'ssh')
+          - inventory_collect_functional.windows_management.reading.winrm_host is sameas (ansible_connection == 'samurai_winrm')
+          - >-
+            (ansible_connection == 'ssh' and inventory_collect_functional.ssh_ok is true) or
+            (ansible_connection == 'samurai_winrm' and inventory_collect_functional.winrm_ok is true
+             and inventory_collect_functional.winrm_tls_pinned is true)
+        quiet: true
+      no_log: true
+
+    - name: "[inventory_collect] Read instance metadata and I/O counters without application records"
+      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path + '/files/collect_windows_sql.ps1') }}"
+      register: inventory_collect_sql_read
+      changed_when: false
+      timeout: 90
+      no_log: true
+
+    - name: "[inventory_collect] Keep only the bounded SQL observation"
+      ansible.builtin.set_fact:
+        inventory_collect_sql_observation: "{{ inventory_collect_sql_read.stdout | from_json }}"
+      no_log: true
+  rescue:
+    - name: "[inventory_collect] Preserve missing SQL coverage explicitly"
+      ansible.builtin.set_fact:
+        inventory_collect_sql_observation: {discovery: unavailable, instances: []}
+      no_log: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Bind the SQL measurement to this inventory"
+  ansible.builtin.set_fact:
+    inventory_collect_sql_record:
+      schema: samurai.windows_sql_inventory/v1
+      binding: "{{ windows_sql_inventory_request }}"
+      captured_at: "{{ now(utc=True, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      observation: "{{ inventory_collect_sql_observation }}"
+  no_log: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Attach the SQL metadata and measurement digest"
+  vars:
+    _sql_record: "{{ inventory_collect_sql_record }}"
+  ansible.builtin.set_fact:
+    ansible_facts: >-
+      {{ ansible_facts | combine({'samurai_windows_sql': _sql_record | combine({
+        'sha256': _sql_record | to_json(ensure_ascii=True, sort_keys=True, separators=[',', ':']) | hash('sha256')
+      })}) }}
+  no_log: true
+  tags: [inventory_collect, collect, functional]
