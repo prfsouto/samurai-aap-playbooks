@@ -329,7 +329,7 @@ function Read-IisApplication($Application, $Manager, $Site) {
     }
 }
 
-function Read-IisConfiguration($Manager, $Services) {
+function Read-IisConfiguration($Manager, $Services, $Diagnostic) {
     $configuration = [ordered]@{
         schema_version = 'samurai.windows_iis_configuration/v1'
         service_accounts = @(foreach ($service in $Services) {
@@ -363,7 +363,7 @@ function Read-IisConfiguration($Manager, $Services) {
             }
         })
     }
-    $configuration.firewall = Read-IisFirewall $configuration.sites
+    $configuration.firewall = Read-IisFirewall $configuration.sites -Diagnostic $Diagnostic
     $directories = @($configuration.sites.applications.virtual_directories)
     if (!($directories | Where-Object { $_.physical_path -ne '%SystemDrive%\inetpub\wwwroot' })) {
         foreach ($site in $configuration.sites) { $site.Remove('log_drive') }
@@ -372,6 +372,7 @@ function Read-IisConfiguration($Manager, $Services) {
     return $configuration
 }
 
+$firewallDiagnostic = [ordered]@{}
 $result = [ordered]@{
     schema_version = 'samurai.windows_iis_function_observation/v1'
     observed_at = [DateTimeOffset]::UtcNow.ToString('o')
@@ -397,7 +398,7 @@ try {
         Add-Type -Path (Join-Path $path 'Microsoft.Web.Administration.dll') -ErrorAction Stop
         $manager = New-Object Microsoft.Web.Administration.ServerManager
         try {
-            $configuration = Read-IisConfiguration $manager $services
+            $configuration = Read-IisConfiguration $manager $services $firewallDiagnostic
         } finally { $manager.Dispose() }
         if ($result.configuration_sha256 -ne (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()) {
             throw 'IIS configuration changed while collecting'
@@ -438,5 +439,6 @@ try {
     $result.observation_state = 'unavailable'
     $result.error = $_.Exception.GetType().Name
     $result.error_line = [int]$_.InvocationInfo.ScriptLineNumber
+    if ($firewallDiagnostic.Count) { $result.firewall_failure = $firewallDiagnostic }
 }
 $result | ConvertTo-Json -Depth 12 -Compress

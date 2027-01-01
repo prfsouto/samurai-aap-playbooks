@@ -41,7 +41,16 @@ function Get-IisRuleKey($Rule) {
     return "$($Rule.origin)|$($Rule.port)|$($Rule.profiles -join ',')|$($Rule.program)|$($Rule.service)|$($Rule.readers -join ',')"
 }
 
-function Read-IisFirewall($Sites, [switch]$BeforeApply) {
+function Get-IisFilterShape($Value) {
+    if ($null -eq $Value) { return 'missing' }
+    if (@($Value).Count -gt 1) { return 'multiple' }
+    if ([string]::IsNullOrWhiteSpace([string]$Value)) { return 'empty' }
+    if ([string]$Value -eq 'NotConfigured') { return 'not_configured' }
+    if ([string]$Value -eq 'Any') { return 'any' }
+    return 'value'
+}
+
+function Read-IisFirewall($Sites, [switch]$BeforeApply, [System.Collections.IDictionary]$Diagnostic) {
     $ports = @(Get-IisTcpPorts $Sites)
     $names = @('Domain','Private','Public')
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
@@ -88,16 +97,40 @@ function Read-IisFirewall($Sites, [switch]$BeforeApply) {
         $interface = $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop
         $kind = $rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop
         $security = $rule | Get-NetFirewallSecurityFilter -ErrorAction Stop
-        if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded') -or
-            $rule.PrimaryStatus -ne 'OK' -or $rule.Action -ne 'Allow' -or $filter.Protocol -notin @('TCP','6') -or
-            (!$tunnel -and [string]$filter.LocalPort -notmatch '^\d+$') -or [string]$filter.RemotePort -ne 'Any' -or
-            [string]$address.LocalAddress -ne 'Any' -or !$address.RemoteAddress -or
-            ($app.Package -and $app.Package -ne 'Any') -or $rule.EdgeTraversalPolicy -ne 'Block' -or
-            ($rule.Platform -and [string]$rule.Platform -ne 'Any') -or $rule.PolicyAppId -or $rule.RemoteDynamicKeywordAddresses -or
-            [string]$interface.InterfaceAlias -ne 'Any' -or [string]$kind.InterfaceType -ne 'Any' -or
-            $security.Authentication -ne 'NotRequired' -or $security.Encryption -ne 'NotRequired' -or
-            [string]$security.OverrideBlockRules -ne 'False' -or $security.LocalUser -ne 'Any' -or
-            $security.RemoteUser -ne 'Any' -or $security.RemoteMachine -ne 'Any') {
+        $failed = [ordered]@{}
+        if ($rule.PolicyStoreSourceType -notin @('Local','GroupPolicy','Generated','Hardcoded')) {
+            $failed.origin = Get-IisFilterShape $rule.PolicyStoreSourceType
+        }
+        if ($rule.PrimaryStatus -ne 'OK') { $failed.status = Get-IisFilterShape $rule.PrimaryStatus }
+        if ($rule.Action -ne 'Allow') { $failed.action = Get-IisFilterShape $rule.Action }
+        if ($filter.Protocol -notin @('TCP','6')) { $failed.protocol = Get-IisFilterShape $filter.Protocol }
+        if (!$tunnel -and [string]$filter.LocalPort -notmatch '^\d+$') { $failed.local_port = Get-IisFilterShape $filter.LocalPort }
+        if ([string]$filter.RemotePort -ne 'Any') { $failed.remote_port = Get-IisFilterShape $filter.RemotePort }
+        if ([string]$address.LocalAddress -ne 'Any') { $failed.local_address = Get-IisFilterShape $address.LocalAddress }
+        if (!$address.RemoteAddress) { $failed.remote_address = Get-IisFilterShape $address.RemoteAddress }
+        if ($app.Package -and $app.Package -ne 'Any') { $failed.package = Get-IisFilterShape $app.Package }
+        if ($rule.EdgeTraversalPolicy -ne 'Block') { $failed.edge = Get-IisFilterShape $rule.EdgeTraversalPolicy }
+        if ($rule.Platform -and [string]$rule.Platform -ne 'Any') { $failed.platform = Get-IisFilterShape $rule.Platform }
+        if ($rule.PolicyAppId) { $failed.app_id = Get-IisFilterShape $rule.PolicyAppId }
+        if ($rule.RemoteDynamicKeywordAddresses) { $failed.dynamic = Get-IisFilterShape $rule.RemoteDynamicKeywordAddresses }
+        if ([string]$interface.InterfaceAlias -ne 'Any') { $failed.interface = Get-IisFilterShape $interface.InterfaceAlias }
+        if ([string]$kind.InterfaceType -ne 'Any') { $failed.interface_type = Get-IisFilterShape $kind.InterfaceType }
+        if ($security.Authentication -ne 'NotRequired') { $failed.authentication = Get-IisFilterShape $security.Authentication }
+        if ($security.Encryption -ne 'NotRequired') { $failed.encryption = Get-IisFilterShape $security.Encryption }
+        if ([string]$security.OverrideBlockRules -ne 'False') { $failed.override_block = Get-IisFilterShape $security.OverrideBlockRules }
+        if ($security.LocalUser -ne 'Any') { $failed.local_user = Get-IisFilterShape $security.LocalUser }
+        if ($security.RemoteUser -ne 'Any') { $failed.remote_user = Get-IisFilterShape $security.RemoteUser }
+        if ($security.RemoteMachine -ne 'Any') { $failed.remote_machine = Get-IisFilterShape $security.RemoteMachine }
+        if ($failed.Count) {
+            if ($null -ne $Diagnostic) {
+                $Diagnostic.rejected = $failed
+                $Diagnostic.port_kind = if ($tunnel) { 'tunnel' }
+                    elseif (@($filter.LocalPort).Count -gt 1) { 'multiple' }
+                    elseif ([string]$filter.LocalPort -match '^\d+$') { 'numeric' }
+                    elseif ([string]$filter.LocalPort -match '^\d+-\d+$') { 'range' }
+                    elseif ([string]$filter.LocalPort -eq 'Any') { 'any' }
+                    else { 'symbolic' }
+            }
             throw 'IIS firewall has a blocking or unsupported rule'
         }
         $scope = @(([string]$rule.Profile) -split ',\s*' | Sort-Object -Unique)
