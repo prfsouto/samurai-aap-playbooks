@@ -6,7 +6,8 @@
 # assembled into one facts document, hashed and PUT to a presigned S3 URL for
 # the engine's Layer-2 transformers to derive OBOM/blueprint/baseline from.
 #
-# The action is READ-ONLY on the collected host — it never mutates it, so the
+# The action is READ-ONLY on the collected host — it never mutates it (only the
+# temporary machine of an image validation gets its SQL Server configured), so the
 # change gate (I2) does not apply (RFC-004 §16.7 read-only class). The upload
 # is a plain HTTPS PUT (ansible.builtin.uri) to a presigned URL the engine
 # minted for this run (model decided 2026-07-10, RFC-004 §16.4/§16.5 —
