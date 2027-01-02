@@ -1,0 +1,41 @@
+---
+# The only step of this role that changes a machine, and only the temporary one that validates an image: the launch
+# has to carry the checks of that same machine. A failure becomes a result, so every other check still runs.
+- name: "[inventory_collect] Configure the SQL Server instances brought by the approved image"
+  tags: [inventory_collect, collect, functional]
+  block:
+    - name: "[inventory_collect] Bind the SQL Server instances to the image validation machine"
+      ansible.builtin.assert:
+        that:
+          - inventory_collect_sql_setup is undefined and windows_sql_completion is undefined
+          - ansible_connection == 'ssh' and ansible_shell_type == 'powershell'
+          - windows_bench_request is defined and windows_sql_setup_request.binding == windows_bench_request.binding
+          - windows_sql_setup_request.binding == windows_program_usage_request
+          - windows_sql_setup_request.binding.organization_id == (inventory_collect_organization_id | int)
+          - windows_sql_setup_request.binding.samurai_execution_id == samurai_execution_id
+          - windows_sql_setup_request.binding.target_host == target_host and target_host == inventory_collect_target_host
+          - windows_sql_setup_request.services | length > 0
+          - windows_sql_setup_request.services | reject('match', '^MSSQL(SERVER|[$][A-Z][A-Z0-9_$#]{0,15})$') | list | length == 0
+          - lookup('ansible.builtin.file', role_path + '/../windows_sql_server/files/complete_instances.ps1') | hash('sha256') == windows_sql_setup_request.script_sha256
+        fail_msg: The SQL Server instances are not bound to this image validation machine
+        quiet: true
+
+    - name: "[inventory_collect] Configure each instance before reading services and programs"
+      ansible.builtin.include_role:
+        name: windows_sql_server
+        tasks_from: complete
+      vars:
+        windows_sql_services: "{{ windows_sql_setup_request.services }}"
+        windows_sql_machine_id: "{{ windows_sql_setup_request.binding.instance_id }}"
+
+    - name: "[inventory_collect] Keep the instances that Setup configured"
+      ansible.builtin.set_fact:
+        inventory_collect_sql_setup:
+          request: "{{ windows_sql_setup_request }}"
+          instances: "{{ windows_sql_completion.result.instances }}"
+  rescue:
+    - name: "[inventory_collect] Keep the reason when SQL Server could not be configured"
+      ansible.builtin.set_fact:
+        inventory_collect_sql_setup:
+          request: "{{ windows_sql_setup_request }}"
+          failure: "{{ (ansible_failed_result.msg | default('SQL Server Setup did not finish') | string)[:500] }}"

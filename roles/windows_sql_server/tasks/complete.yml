@@ -1,0 +1,31 @@
+---
+# Inputs: windows_sql_services, from the approved plan, and windows_sql_machine_id, the EC2 machine that receives them.
+# Setup protects its settings with DPAPI, which the key of an SSH logon cannot use, so it runs as SYSTEM.
+- name: "[windows_sql_server] Configure the prepared SQL Server instances on this machine"
+  ansible.windows.win_powershell:
+    script: |
+      param([string]$InstanceId, [string[]]$Services)
+      {{ lookup('ansible.builtin.file', playbook_dir + '/files/read_windows_winrm_https.ps1') }}
+      {{ lookup('ansible.builtin.file', role_path + '/files/complete_instances.ps1') }}
+      $Ansible.Result = Complete-SqlInstances $InstanceId $Services
+      $Ansible.Changed = [bool]@($Ansible.Result.instances | Where-Object { $_.configured }).Count
+    parameters:
+      InstanceId: "{{ windows_sql_machine_id }}"
+      Services: "{{ windows_sql_services }}"
+    error_action: stop
+  become: true
+  become_method: ansible.builtin.runas
+  become_user: SYSTEM
+  register: windows_sql_completion
+  async: 3600
+  poll: 15
+  tags: [windows_sql_server]
+
+- name: "[windows_sql_server] Require every instance to be running"
+  ansible.builtin.assert:
+    that:
+      - windows_sql_completion.result.failure is undefined
+      - windows_sql_completion.result.instances | map(attribute='service') | list == windows_sql_services
+    fail_msg: "{{ windows_sql_completion.result.failure | default('SQL Server did not report every approved instance') }}"
+    quiet: true
+  tags: [windows_sql_server]
