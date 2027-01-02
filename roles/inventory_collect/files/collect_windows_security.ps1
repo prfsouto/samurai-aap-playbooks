@@ -73,6 +73,74 @@ if (Test-Path -LiteralPath $frameworkPath) {
 $dotnet = @(Get-RuntimeVersions 'Microsoft.NETCore.App')
 $aspnetcore = @(Get-RuntimeVersions 'Microsoft.AspNetCore.App')
 $windowsDesktop = @(Get-RuntimeVersions 'Microsoft.WindowsDesktop.App')
+function Get-AwsPvObservation {
+    try {
+        $systems = @(Get-CimInstance -ClassName Win32_ComputerSystem)
+        $disks = @(Get-Disk | Where-Object { $_.IsBoot -eq $true })
+        if ($systems.Count -ne 1 -or $disks.Count -ne 1) { return $null }
+        $components = @('xenbus', 'xeniface', 'xennet', 'xenvbd', 'xenvif')
+        $drivers = @(
+            foreach ($driver in @(Get-CimInstance -ClassName Win32_SystemDriver)) {
+                if ($driver.Name -notin $components) { continue }
+                if ($driver.Started -isnot [bool]) { return $null }
+                [pscustomobject]@{
+                    name = ([string]$driver.Name).ToLowerInvariant()
+                    state = [string]$driver.State
+                    started = $driver.Started
+                }
+            }
+        )
+        return [pscustomobject]@{
+            manufacturer = ([string]$systems[0].Manufacturer).Trim()
+            instance_type = ([string]$systems[0].Model).Trim().ToLowerInvariant()
+            boot_bus = [string]$disks[0].BusType
+            boot_model = ([string]$disks[0].FriendlyName).Trim()
+            boot_serial = ([string]$disks[0].SerialNumber).Trim().ToLowerInvariant()
+            drivers = @($drivers | Sort-Object name)
+        }
+    } catch {
+        # An unavailable guest observation must not certify an unused driver.
+        return $null
+    }
+}
+function Get-VisualCppObservation {
+    try {
+        if (-not [Environment]::Is64BitProcess) { return $null }
+        $runtime = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
+        if ($runtime.Installed -isnot [int] -or $runtime.Installed -ne 1) { return $null }
+        $files = @(
+            foreach ($name in @('vcruntime140.dll', 'msvcp140.dll')) {
+                $path = Join-Path $env:windir "System32\$name"
+                $before = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                $file = (Get-Item -LiteralPath $path).VersionInfo
+                $signature = Get-AuthenticodeSignature -LiteralPath $path
+                $after = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                if (-not $before -or $before -ne $after) { return $null }
+                [pscustomobject]@{
+                    name = $name
+                    version = @($file.FileMajorPart, $file.FileMinorPart, $file.FileBuildPart, $file.FilePrivatePart) -join '.'
+                    signature = [string]$signature.Status
+                    signer = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+                    sha256 = $after.ToLowerInvariant()
+                }
+            }
+        )
+        return [pscustomobject]@{
+            installed = $true
+            arch = 'x64'
+            version = ([string]$runtime.Version) -replace '^v', ''
+            files = $files
+        }
+    } catch {
+        # The registry label alone cannot identify the installed runtime.
+        return $null
+    }
+}
+$technology = [pscustomobject]@{
+    schema = 'samurai.windows_technology/v1'
+    aws = Get-AwsPvObservation
+    visual_cpp = Get-VisualCppObservation
+}
 $rebootAfter = Get-RebootObservation
 $bootAfter = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
 $hotfixesAfter = @(Get-HotFix | ForEach-Object { $_.HotFixID } | Sort-Object)
@@ -107,4 +175,5 @@ if ($cv.CurrentBuild -ne $cvAfter.CurrentBuild -or $cv.UBR -ne $cvAfter.UBR -or
     aspnetcore = $aspnetcore
     windowsdesktop = $windowsDesktop
     dotnet_framework = $framework
+    technology_evidence = $technology
 } | ConvertTo-Json -Depth 5 -Compress
