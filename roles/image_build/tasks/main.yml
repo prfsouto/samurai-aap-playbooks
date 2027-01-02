@@ -469,6 +469,40 @@
         - not (image_build_source_identity.skipped | default(false))
       tags: [image_build, build]
 
+    - name: "[image_build] Look for the AWS image recorded in the approved proposal"
+      ansible.builtin.command:
+        argv:
+          - "{{ image_build_aws_cli_binary }}"
+          - ec2
+          - describe-images
+          - --region
+          - "{{ image_build_packer_vars.aws_region | default(lookup('env', 'AWS_REGION'), true) | default(lookup('env', 'AWS_DEFAULT_REGION'), true) }}"
+          - --owners
+          - "{{ image_build_packer_vars.ami_owner_id | default('') }}"
+          - --filters
+          - "Name=image-id,Values={{ image_build_source_template.content | b64decode | regex_findall(image_build_recorded_image_pattern) | first }}"
+          - Name=state,Values=available
+          - --query
+          - length(Images)
+          - --output
+          - text
+      register: image_build_recorded_image
+      changed_when: false
+      when:
+        - image_build_cloud_provider == 'aws'
+        - (image_build_source_template.content | b64decode) is search(image_build_recorded_image_pattern)
+      tags: [image_build, build]
+
+    - name: "[image_build] Refuse before launch when AWS no longer offers the recorded image"
+      ansible.builtin.assert:
+        that:
+          - image_build_recorded_image.stdout | trim == '1'
+        fail_msg: >-
+          AWS no longer offers the image recorded in the approved proposal.
+          Generate a new proposal. No instance was launched.
+      when: not (image_build_recorded_image.skipped | default(false))
+      tags: [image_build, build]
+
     - name: "[image_build] List the variables the approved template actually declares"
       ansible.builtin.set_fact:
         image_build_declared_vars: "{{ lookup('ansible.builtin.file', image_build_resolved_template_path) | regex_findall(image_build_variable_declaration_pattern) | unique }}"
