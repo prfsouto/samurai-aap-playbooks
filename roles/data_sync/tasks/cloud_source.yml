@@ -5,7 +5,8 @@
 # Quem fala com a API do provider é o Ansible, com a credencial que o AAP já injeta no
 # Job Template (o mesmo `samurai_aws_credential` que o role `provision` usa). O binário
 # recebe um caminho de dispositivo e não conhece nuvem nenhuma — é o que mantém o núcleo
-# sem SDK e a credencial fora do processo que escreve em bloco.
+# sem SDK e a credencial fora do processo que escreve em bloco. No Windows este arquivo para no
+# anexo: quem acha o disco dentro da máquina é o replicate_windows.yml.
 #
 # O volume criado aqui é efêmero: nasce nesta operação, é etiquetado, e o cleanup o
 # destrói. Se o candidato sai do ar, o cleanup não roda: a remoção do servidor acha o volume
@@ -204,6 +205,7 @@
   register: data_sync_device_resolution
   changed_when: false
   failed_when: false
+  when: not (samurai_candidate_windows | default(false) | bool)
   tags: [data_sync, cloud]
 
 - name: "[data_sync] Refuse to replicate from a device we could not identify"
@@ -219,6 +221,7 @@
       pointing at a different disk. The stage refuses rather than replicate from
       the wrong source.
     quiet: true
+  when: not (samurai_candidate_windows | default(false) | bool)
   tags: [data_sync, cloud, guard]
 
 - name: "[data_sync] Point the engine at the device that carries this volume id"
@@ -228,4 +231,5 @@
     data_sync_source_device_resolved_by: >-
       {{ 'nvme_serial' if (data_sync_device_resolution.stdout | trim) != data_sync_cloud_attach_device
          else 'attachment_name' }}
+  when: not (samurai_candidate_windows | default(false) | bool)
   tags: [data_sync, cloud]
