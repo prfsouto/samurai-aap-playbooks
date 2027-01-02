@@ -6,11 +6,7 @@ $Ansible.Changed = $false
 $command = $CommandJson | ConvertFrom-Json
 $record = $command.record
 
-function Get-IisProtectedDisk($Volume, [bool]$Offline) {
-    if ($Volume.access.disk_read_only -isnot [bool] -or !$Volume.access.disk_read_only -or
-        $Volume.access.disk_offline -isnot [bool] -or $Volume.access.disk_offline -or
-        $Volume.access.partition_read_only -isnot [bool] -or $Volume.access.partition_size_bytes -le 0 -or
-        $Volume.access.partition_number -le 0) { throw 'IIS source access is not proven read-only' }
+function Find-IisDisk($Volume) {
     $wanted = ([string]$Volume.destination_volume_stable_id).Replace('-', '')
     if ($wanted -notmatch '^vol[0-9a-f]+$' -or $Volume.source_volume_stable_id -eq $Volume.destination_volume_stable_id -or
         $Volume.mount_point -notmatch '^[A-Z]:\\$') { throw 'IIS volume identity is missing' }
@@ -20,10 +16,27 @@ function Get-IisProtectedDisk($Volume, [bool]$Offline) {
     })
     if ($found.Count -ne 1 -or $found[0].IsSystem -isnot [bool] -or $found[0].IsSystem -or
         $found[0].IsBoot -isnot [bool] -or $found[0].IsBoot -or
-        $found[0].IsReadOnly -isnot [bool] -or !$found[0].IsReadOnly -or
-        $found[0].IsOffline -isnot [bool] -or $found[0].IsOffline -ne $Offline -or
+        $found[0].IsReadOnly -isnot [bool] -or $found[0].IsOffline -isnot [bool] -or
         [long]$found[0].Size -ne [long]$Volume.size_bytes) { throw 'IIS candidate disk is not isolated' }
     return $found[0]
+}
+
+function Get-IisProtectedDisk($Volume, [bool]$Offline) {
+    if ($Volume.access.disk_read_only -isnot [bool] -or !$Volume.access.disk_read_only -or
+        $Volume.access.disk_offline -isnot [bool] -or $Volume.access.disk_offline -or
+        $Volume.access.partition_read_only -isnot [bool] -or $Volume.access.partition_size_bytes -le 0 -or
+        $Volume.access.partition_number -le 0) { throw 'IIS source access is not proven read-only' }
+    $disk = Find-IisDisk $Volume
+    if (!$disk.IsReadOnly -or $disk.IsOffline -ne $Offline) { throw 'IIS candidate disk is not isolated' }
+    return $disk
+}
+
+function Get-IisServingDisk($Volume) {
+    if (!$command.owned) { return Get-IisProtectedDisk $Volume $false }
+    # After the switch the data belongs to this server, which already writes to it.
+    $disk = Find-IisDisk $Volume
+    if ($disk.IsReadOnly -or $disk.IsOffline) { throw 'IIS data disk does not belong to this server yet' }
+    return $disk
 }
 
 function Mount-IisReadOnlyVolume($Volume) {
@@ -158,7 +171,7 @@ function Set-IisSite($Manager, $Spec) {
 function Confirm-IisCandidate {
     if ((Read-SamuraiInstance).instanceId -cne $record.candidate_instance_id) { throw 'IIS candidate changed' }
     foreach ($volume in $volumes) {
-        $disk = Get-IisProtectedDisk $volume $false
+        $disk = Get-IisServingDisk $volume
         $partition = Get-Partition -DriveLetter $volume.mount_point.Substring(0,1)
         if ($partition.DiskNumber -ne $disk.Number -or
             ([string]$partition.Guid).Trim('{}') -ne ([string]$volume.source_partition_guid).Trim('{}')) {
@@ -277,14 +290,20 @@ try {
         (Read-SamuraiInstance).instanceId -cne $record.candidate_instance_id) { throw $failure }
     $failure = 'IIS firewall is incomplete or would grant different access on the candidate'
     $null = Get-IisFirewallPlan $record.configuration
-    $failure = 'IIS candidate data volumes could not be mounted read-only'
-    foreach ($volume in $record.volumes) {
-        $null = Get-IisProtectedDisk $volume $true
-        if (Get-PSDrive -Name $volume.mount_point.Substring(0,1) -ErrorAction SilentlyContinue) {
-            throw 'IIS drive is occupied before mounting the data disk'
+    if ($command.owned) {
+        $failure = 'IIS data volumes are not in use by this server yet'
+        $volumes = @($record.volumes)
+        Confirm-IisCandidate
+    } else {
+        $failure = 'IIS candidate data volumes could not be mounted read-only'
+        foreach ($volume in $record.volumes) {
+            $null = Get-IisProtectedDisk $volume $true
+            if (Get-PSDrive -Name $volume.mount_point.Substring(0,1) -ErrorAction SilentlyContinue) {
+                throw 'IIS drive is occupied before mounting the data disk'
+            }
         }
+        $volumes = @(foreach ($volume in $record.volumes) { Mount-IisReadOnlyVolume $volume })
     }
-    $volumes = @(foreach ($volume in $record.volumes) { Mount-IisReadOnlyVolume $volume })
     $configuration = $record.configuration
     foreach ($site in $configuration.sites) {
         foreach ($app in $site.applications) {

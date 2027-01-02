@@ -170,7 +170,20 @@
           when: samurai_source_interpreter_evidence is defined
     - name: Run the Windows consistency action on the frozen server
       when: samurai_consistency_command.parameters.platform | default('linux') == 'windows_server'
+      vars:
+        windows_action: "{{ samurai_consistency_command.scope.action }}"
+        windows_order: "{{ samurai_consistency_command.parameters.units | default([]) }}"
+        windows_databases: "{{ windows_order | rejectattr('unit', 'equalto', 'W3SVC') | list }}"
+        windows_has_sites: "{{ windows_order | selectattr('unit', 'equalto', 'W3SVC') | list | length > 0 }}"
+        windows_on_candidate: "{{ samurai_consistency_command.parameters.data_unit_host | default('') == 'candidate' }}"
       block:
+        # A origem para inteira, pela nuvem. Parar um serviço nela o deixaria com partida manual depois da volta.
+        - name: Refuse to stop the data services of the source
+          ansible.builtin.assert:
+            that: windows_on_candidate | bool
+            fail_msg: Only the new server has its data services stopped by this action
+            quiet: true
+          when: windows_action == 'stop_data_units'
         - name: Validate Windows source identity, partition and elevated token
           ansible.windows.win_powershell:
             path: "{{ playbook_dir }}/files/samurai_windows_source_preflight.ps1"
@@ -180,6 +193,16 @@
               CommandJson: "{{ samurai_consistency_command | to_json }}"
             error_action: stop
           register: windows_consistency_result
+        # Os sites usam os bancos: param antes deles e voltam depois.
+        - name: Stop the sites of this server
+          ansible.windows.win_powershell:
+            path: "{{ playbook_dir }}/files/hold_windows_services.ps1"
+            parameters:
+              Services: [W3SVC, WAS]
+            error_action: stop
+          when:
+            - windows_action == 'stop_data_units'
+            - windows_has_sites | bool
         # SYSTEM pertence ao grupo de administradores e abre a sessão local do banco sem levar senha.
         - name: Start, prove or stop the SQL Server instances that use the data disks
           become: true
@@ -189,14 +212,90 @@
             path: "{{ playbook_dir }}/files/samurai_windows_data_units.ps1"
             depth: 8
             parameters:
-              CommandJson: "{{ samurai_consistency_command | to_json }}"
+              CommandJson: "{{ samurai_consistency_command | combine({'parameters': {'units': windows_databases}}, recursive=True) | to_json }}"
             error_action: stop
           register: windows_units_result
-          when: samurai_consistency_command.scope.action in ['start_data_units', 'prove_data_units', 'stop_data_units']
+          when:
+            - windows_action in ['start_data_units', 'prove_data_units', 'stop_data_units']
+            - windows_databases | length > 0 or not (windows_has_sites | bool)
+        - name: Bring back the sites of the source
+          ansible.windows.win_powershell:
+            script: |
+              Start-Service -Name W3SVC
+              (Get-Service -Name W3SVC).WaitForStatus('Running', '00:01:00')
+            error_action: stop
+          when:
+            - windows_action == 'start_data_units'
+            - windows_has_sites | bool
+            - not (windows_on_candidate | bool)
+        - name: Apply the approved sites on the disks that now belong to this server
+          ansible.windows.win_powershell:
+            script: |
+              param([Parameter(Mandatory=$true)][string]$CommandJson)
+              {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/read_windows_winrm_https.ps1') }}
+              {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/read_windows_iis_firewall.ps1') }}
+              & {
+                {{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_iis.ps1') }}
+              } -CommandJson $CommandJson
+            parameters:
+              CommandJson: >-
+                {{ {'record': samurai_consistency_command.parameters.iis, 'owned': true,
+                    'instance_id': samurai_consistency_command.scope.source_instance_id,
+                    'organization_id': samurai_consistency_command.scope.organization_id,
+                    'attempt_id': samurai_consistency_command.parameters.iis.execution_id} | to_json }}
+            depth: 6
+            error_action: stop
+          register: windows_sites_apply
+          no_log: true
+          when:
+            - windows_action == 'start_data_units'
+            - windows_has_sites | bool
+            - windows_on_candidate | bool
+        - name: Stop when a dependency of the sites is unavailable on this server
+          ansible.builtin.fail:
+            msg: "{{ windows_sites_apply.result.failure }}"
+          when: windows_sites_apply.result.failure is defined
+        - name: Read the sites that this server serves
+          ansible.windows.win_powershell:
+            error_action: stop
+            script: |
+              {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/read_windows_iis_firewall.ps1') }}
+              {{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/inventory_collect/files/collect_windows_iis_function.ps1') }}
+          register: windows_sites_read
+          changed_when: false
+          no_log: true
+          when:
+            - windows_action == 'prove_data_units'
+            - windows_has_sites | bool
         - name: Publish what was measured on the Windows server
+          vars:
+            windows_sites: "{{ (windows_sites_read.output | default(['{}'], true))[0] | from_json }}"
+            windows_sites_running: >-
+              {{ windows_sites.services | default([]) | selectattr('State', 'equalto', 'Running') | map(attribute='Name')
+                 | sort == ['W3SVC', 'WAS'] }}
+            windows_sites_measured: >-
+              {{ windows_sites.observation_state | default('') == 'observed' and windows_sites.configuration is mapping
+                 and windows_sites_running | bool }}
+            windows_sites_row: >-
+              {{ {'unit': 'W3SVC', 'active_state': 'inactive' if windows_action == 'stop_data_units' else 'active'}
+                 if windows_action != 'prove_data_units' else
+                 {'unit': 'W3SVC', 'active_state': 'active',
+                  'site': {'status': 'measured', 'configuration': windows_sites.configuration}}
+                 if windows_sites_measured | bool else
+                 {'unit': 'W3SVC', 'active_state': 'active' if windows_sites_running | bool else 'inactive',
+                  'site': {'status': 'failed', 'reason': 'the IIS configuration or services could not be read'}} }}
+            windows_units: >-
+              {{ windows_units_result.result | default({'units': [], 'state': {
+                   'start_data_units': 'UNITS_RUNNING', 'stop_data_units': 'UNITS_STOPPED'}[windows_action]
+                   | default('UNITS_VERIFIED')}) }}
           ansible.builtin.set_stats:
             data:
-              samurai_consistency_observation: "{{ windows_consistency_result.result.consistency_observation | combine(windows_units_result.result | default({})) }}"
+              samurai_consistency_observation: >-
+                {{ windows_consistency_result.result.consistency_observation
+                   | combine(windows_units_result.result | default({}))
+                   | combine({'units': windows_units.units + [windows_sites_row],
+                              'state': 'UNITS_FAILED' if windows_sites_row.site.status | default('') == 'failed'
+                                       else windows_units.state} if windows_has_sites | bool else {}) }}
             aggregate: false
       rescue:
         - name: Record why the Windows action failed

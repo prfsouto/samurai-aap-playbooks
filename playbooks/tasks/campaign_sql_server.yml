@@ -32,18 +32,7 @@
 
 - name: Keep each instance stopped until the data disks belong to this server
   ansible.windows.win_powershell:
-    script: |
-      param([string[]]$Services)
-      $waiting = foreach ($name in $Services) {
-          $service = Get-Service -Name $name
-          # SQL Server Agent starts the instance it depends on, so it waits too.
-          foreach ($item in @($service) + @($service.DependentServices)) { Set-Service -Name $item.Name -StartupType Manual }
-          Stop-Service -Name $name -Force
-          $service = Get-Service -Name $name
-          if ($service.Status -ne 'Stopped' -or $service.StartType -ne 'Manual') { throw "$name did not stop on the new server." }
-          @{ name = $name; state = [string]$service.Status; mode = [string]$service.StartType }
-      }
-      $Ansible.Result = @{ services = @($waiting) }
+    path: "{{ playbook_dir }}/files/hold_windows_services.ps1"
     parameters:
       Services: "{{ sql_record.services }}"
     error_action: stop
