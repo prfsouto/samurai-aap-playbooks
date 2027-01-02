@@ -1,10 +1,10 @@
 ---
-- name: "[data_sync] Require the Windows source export and isolated physical destination"
+- name: "[data_sync] Require the Windows source and isolated physical destination"
   ansible.builtin.assert:
     that:
       - samurai_candidate_windows | bool
       - data_sync_mode == 'data_volume'
-      - data_sync_source_transport == 'snapshot-export'
+      - data_sync_source_transport in ['cloud-volume', 'snapshot-export']
       - data_sync_source_snapshot | length > 0
       - data_sync_execution_id | regex_search('^[A-Za-z0-9._-]+$') is not none
       - data_sync_destination | length > 0
@@ -43,8 +43,49 @@
           JournalPath: "{{ data_sync_journal_dir }}"
         error_action: stop
 
+    - name: "[data_sync] Attach the source snapshot to the candidate as an ephemeral volume"
+      ansible.builtin.include_tasks: cloud_source.yml
+      vars:
+        data_sync_cloud_attach_device: xvds
+      when: data_sync_source_transport == 'cloud-volume'
+
+    # B nasce com NewDiskPolicy OfflineAll. Disco da foto ligado já teria sido montado e alterado.
+    - name: "[data_sync] Find the source disk by its volume id and require it offline"
+      ansible.windows.win_powershell:
+        script: |
+          [CmdletBinding()]
+          param([string]$VolumeId, [int]$TimeoutSeconds)
+          $ErrorActionPreference = 'Stop'
+          $wanted = $VolumeId.Replace('-', '').ToLowerInvariant()
+          $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+          do {
+            Update-HostStorageCache -ErrorAction SilentlyContinue
+            $found = @(Get-Disk | Where-Object {
+              $serial = ([string]$_.SerialNumber).Trim() -replace '_00000001\.$', ''
+              $serial.Replace('-', '').ToLowerInvariant() -eq $wanted
+            })
+            if ($found.Count -gt 0) { break }
+            Start-Sleep -Seconds 5
+          } while ([DateTime]::UtcNow -lt $deadline)
+          if ($found.Count -ne 1) { throw 'No single disk on this host carries the source volume id.' }
+          if (-not $found[0].IsOffline) { throw 'The source disk came online before the copy.' }
+          $Ansible.Result = @{ path = "\\.\PhysicalDrive$($found[0].Number)" }
+        parameters:
+          VolumeId: "{{ data_sync_cloud_volume_id }}"
+          TimeoutSeconds: "{{ data_sync_cloud_attach_timeout | int }}"
+        error_action: stop
+      register: data_sync_windows_source_disk
+      changed_when: false
+      when: data_sync_source_transport == 'cloud-volume'
+
+    - name: "[data_sync] Read the source from that disk"
+      ansible.builtin.set_fact:
+        data_sync_source: "{{ data_sync_windows_source_disk.result.path }}"
+      when: data_sync_source_transport == 'cloud-volume'
+
     - name: "[data_sync] Open the private source snapshot descriptor"
       ansible.builtin.include_tasks: snapshot_source.yml
+      when: data_sync_source_transport == 'snapshot-export'
 
     - name: "[data_sync] Stage the Windows Replication Engine from its pinned EE"
       ansible.windows.win_copy:
@@ -127,6 +168,16 @@
           - data_sync_verify.destination_verified_bytes | int == data_sync_item.size_bytes | int
         quiet: true
   always:
+    # Primeiro: roda no controlador e não depende de B responder. O volume guarda cópia de dado do cliente.
+    - name: "[data_sync] Destroy the ephemeral source volume"
+      when: data_sync_cloud_volume_id | default('') | length > 0
+      block:
+        - ansible.builtin.include_tasks: cloud_cleanup.yml
+      rescue:
+        - ansible.builtin.set_fact:
+            data_sync_cleanup_failed: true
+            data_sync_cloud_residue: "{{ [data_sync_cloud_volume_id] }}"
+
     - name: "[data_sync] Restore offline readonly B after success or failure"
       ansible.windows.win_powershell:
         path: "{{ playbook_dir }}/files/samurai_windows_destination.ps1"
@@ -149,7 +200,7 @@
         - data_sync_windows_protect.failed | default(true) | bool
 
     - name: "[data_sync] Revoke source access even if descriptor creation failed"
-      when: data_sync_source_snapshot | length > 0
+      when: data_sync_source_transport == 'snapshot-export'
       block:
         - ansible.builtin.include_tasks: snapshot_cleanup.yml
       rescue:
@@ -186,8 +237,19 @@
              'expected_disposition': 'must_be_deleted_before_commit',
              'actual_state': ('present' if data_sync_windows_binary_observation.stat.exists else 'absent')
                if data_sync_windows_binary_observation.stat.exists | default(none) | type_debug == 'bool'
-               else 'unknown'}] }}
+               else 'unknown'}]
+             + ([{'kind': 'ephemeral_source_volume', 'identifier': data_sync_cloud_volume_id,
+                  'expected_disposition': 'must_be_deleted_before_commit',
+                  'actual_state': data_sync_windows_source_volume_state},
+                 {'kind': 'transient_attachment', 'identifier': data_sync_cloud_volume_id ~ ':' ~ new_hostname,
+                  'expected_disposition': 'must_be_deleted_before_commit',
+                  'actual_state': 'absent' if data_sync_windows_source_volume_state == 'absent' else 'unknown'}]
+                if data_sync_cloud_volume_id | default('') | length > 0 else []) }}
         campaign_data_sync_residues: "{{ campaign_data_sync_residues | default([]) + (data_sync_cloud_residue | default([])) }}"
+      vars:
+        data_sync_windows_source_volume_state: >-
+          {{ ('present' if data_sync_volume_check.volumes | length > 0 else 'absent')
+             if data_sync_volume_check.volumes | default(none) | type_debug == 'list' else 'unknown' }}
 
 - name: "[data_sync] Refuse to publish success without destination isolation and cleanup"
   ansible.builtin.assert:
