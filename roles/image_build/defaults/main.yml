@@ -105,3 +105,5 @@ image_build_azure_proof_retries: "{{ samurai_image_build_azure_proof_retries | d
 # packer -var list to these (Packer hard-fails on undeclared -var, and the
 # approved variables.json legitimately carries governance-only entries).
 image_build_variable_declaration_pattern: 'variable\s+"([^"]+)"'
+# Exact AWS image that the approved Windows proposal wrote into the template.
+image_build_recorded_image_pattern: 'image-id\s*=\s*"(ami-[0-9a-f]+)"'
