@@ -214,7 +214,7 @@ function Read-IisAccess($Acl, $Manager, $Site, $App, $Dir) {
     } catch { return $null }
 }
 
-function Read-IisStaticContent([string]$Path, $Access, [bool]$Manual) {
+function Read-IisContent([string]$Path, $Access, [bool]$Manual) {
     if (!$Access.pool_read -or !$Access.anonymous_read -or $Access.anonymous -notin 'pool','iusr') { return $null }
     $pool = @($Access.pool_sid, 'S-1-1-0')
     if (!$Manual) { $pool += 'S-1-5-32-568' }
@@ -243,9 +243,6 @@ function Read-IisStaticContent([string]$Path, $Access, [bool]$Manual) {
                 $digest = 'directory'
                 if ($entry.PSIsContainer) { $pending.Push($entry.FullName) }
                 else {
-                    if ($entry.Extension -notmatch '^\.(html?|css|js|txt|json|xml|csv|png|jpe?g|gif|ico|svg|webp|woff2?|pdf)$') {
-                        return $null
-                    }
                     $digest = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
                     if ($digest -notmatch '^[0-9a-f]{64}$') { return $null }
                     $files++
@@ -314,7 +311,7 @@ function Read-IisApplication($Application, $Manager, $Site) {
             if ($access -and $directory.PhysicalPath -match '^[a-z]:\\' -and
                 $directory.PhysicalPath.Substring(0,2) -ine $env:SystemDrive) {
                 $manual = $Manager.ApplicationPools[$Application.ApplicationPoolName].ProcessModel.GetAttributeValue('manualGroupMembership')
-                $content = Read-IisStaticContent $directory.PhysicalPath $access $manual
+                $content = Read-IisContent $directory.PhysicalPath $access $manual
             }
             [ordered]@{
                 path = [string]$directory.Path
