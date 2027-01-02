@@ -235,6 +235,14 @@
             - samurai_candidate_windows | bool
             - campaign_configuration_source.json.winrm_https is defined
 
+        - name: "Configure the approved SQL Server instances before the final delta"
+          ansible.builtin.include_tasks: tasks/campaign_sql_server.yml
+          vars:
+            sql_record: "{{ campaign_configuration_source.json.sql_server }}"
+          when:
+            - samurai_candidate_windows | bool
+            - campaign_configuration_source.json.sql_server is defined
+
         - name: "Open and perform final delta"
           when: campaign_copies | bool
           block:
