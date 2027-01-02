@@ -16,7 +16,8 @@ def test_template_uses_the_importer_list_contract():
 
 def test_windows_consistency_preserves_the_required_nested_wire_members():
     plays = yaml.safe_load((Path(__file__).resolve().parents[1] / 'playbooks/data_consistency.yml').read_text())
-    task = next(t for p in plays for t in p.get('tasks', []) if 'ansible.windows.win_powershell' in t)
+    task = next(t for p in plays for outer in p.get('tasks', []) for t in outer.get('block', [])
+                if 'ansible.windows.win_powershell' in t)
     wire = {'consistency_observation': {'scope': {'organization_id': 1},
             'observed_volumes': [{'stable_id': 'vol-source', 'partition_guid': 'gpt-guid',
                                  'mount_point': 'D:\\', 'disk_size_bytes': 4294967296}]}}

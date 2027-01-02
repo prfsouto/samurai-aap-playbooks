@@ -10,7 +10,12 @@ $command = $CommandJson | ConvertFrom-Json
 $scope = $command.scope
 $volumes = @($command.parameters.volumes)
 $action = [string]$scope.action
-if ($action -notin @('acquire', 'inspect_candidate', 'activate_candidate', 'release_abort') -or
+$resultState = @{ acquire = 'PREPARED'; inspect_candidate = 'CANDIDATE_READ_ONLY'; activate_candidate = 'CANDIDATE_WRITABLE'
+    deactivate_candidate = 'CANDIDATE_READ_ONLY'; release_abort = 'WRITES_RESUMED'; restore_source = 'WRITES_RESUMED'
+    start_data_units = 'UNITS_FAILED'; prove_data_units = 'UNITS_FAILED'; stop_data_units = 'UNITS_FAILED' }[$action]
+$returnsWrites = $action -in @('release_abort', 'restore_source')
+$blocksCandidate = $action -in @('stop_data_units', 'deactivate_candidate')
+if (-not $resultState -or
     [int]$scope.organization_id -le 0 -or [int]$scope.generation -le 0 -or
     $volumes.Count -eq 0) {
     throw 'Windows consistency command has no governed source scope.'
@@ -81,8 +86,11 @@ $observed = @(foreach ($item in $volumes) {
     if ($matches.Count -ne 1 -or $matches[0].IsBoot -or $matches[0].IsSystem) {
         throw 'Windows data disk is ambiguous or system-owned.'
     }
-    if ($action -in @('acquire', 'release_abort') -and ($matches[0].IsOffline -or $matches[0].IsReadOnly)) {
+    if (($returnsWrites -or $action -eq 'acquire') -and ($matches[0].IsOffline -or $matches[0].IsReadOnly)) {
         throw 'Source data disk must be online and writable.'
+    }
+    if ($action -in @('start_data_units', 'prove_data_units') -and ($matches[0].IsOffline -or $matches[0].IsReadOnly)) {
+        throw 'The data disk of this server is not writable, so its database cannot run.'
     }
     if ($action -eq 'inspect_candidate' -and (-not $matches[0].IsOffline -or -not $matches[0].IsReadOnly)) {
         throw 'Candidate data disk is not offline and readonly before transfer.'
@@ -107,7 +115,13 @@ $observed = @(foreach ($item in $volumes) {
         $disk = Get-Disk -Number $disk.Number
         if ($disk.IsOffline -or $disk.IsReadOnly) { throw 'Candidate data disk did not gain write authority.' }
     }
-    if ($action -ne 'inspect_candidate') {
+    if ($action -eq 'deactivate_candidate') {
+        if (-not $disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $true -ErrorAction Stop }
+        Set-Disk -Number $disk.Number -IsReadOnly $true -ErrorAction Stop
+        $disk = Get-Disk -Number $disk.Number
+        if (-not $disk.IsOffline -or -not $disk.IsReadOnly) { throw 'Candidate data disk kept its write authority.' }
+    }
+    if ($action -ne 'inspect_candidate' -and -not $blocksCandidate) {
         $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction Stop | Where-Object {
             ([string]$_.Guid).Trim('{}') -ieq ([string]$item.partition_guid).Trim('{}')
         })
@@ -121,7 +135,7 @@ $observed = @(foreach ($item in $volumes) {
     }
     $observedGuid = ([string]$parts[0].Guid).Trim('{}')
     $writesResumed = $false
-    if ($action -eq 'release_abort') {
+    if ($returnsWrites) {
         $probeDirectory = Join-Path ([string]$item.mount_point) '.samurai-consistency'
         $directoryExisted = Test-Path -LiteralPath $probeDirectory
         New-Item -ItemType Directory -Force -Path $probeDirectory -ErrorAction Stop | Out-Null
@@ -151,8 +165,6 @@ $observed = @(foreach ($item in $volumes) {
         writes_resumed = $writesResumed }
 })
 if ($observed.Count -ne $volumes.Count) { throw 'Required Windows volumes were not observed.' }
-$resultState = @{ acquire = 'PREPARED'; inspect_candidate = 'CANDIDATE_READ_ONLY';
-    activate_candidate = 'CANDIDATE_WRITABLE'; release_abort = 'WRITES_RESUMED' }[$action]
 $Ansible.Result = @{ consistency_observation = @{ scope = $scope; state = $resultState;
     observed_volumes = $observed; observed_at = [DateTime]::UtcNow.ToString('o') } }
-$Ansible.Changed = $action -in @('activate_candidate', 'release_abort')
+$Ansible.Changed = $returnsWrites -or $action -in @('activate_candidate', 'deactivate_candidate')

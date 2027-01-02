@@ -7,7 +7,12 @@
       ansible.builtin.add_host:
         name: samurai_consistency_source
         ansible_host: "{{ consistency_host }}"
-        ansible_connection: ssh
+        # Conta Windows da origem entra por WinRM HTTPS, com o certificado que a plataforma já conferiu.
+        ansible_connection: "{{ (samurai_consistency_command.parameters.connection | default({})).type | default('ssh') }}"
+        ansible_port: "{{ (samurai_consistency_command.parameters.connection | default({})).port | default(omit) }}"
+        ansible_samurai_winrm_fingerprint: "{{ (samurai_consistency_command.parameters.connection | default({})).fingerprint | default(omit) }}"
+        ansible_winrm_transport: "{{ 'ntlm' if samurai_consistency_command.parameters.connection is defined else omit }}"
+        ansible_winrm_server_cert_validation: "{{ 'validate' if samurai_consistency_command.parameters.connection is defined else omit }}"
         ansible_shell_type: "{{ 'powershell' if samurai_consistency_command.parameters.platform | default('linux') == 'windows_server' else 'sh' }}"
 
 - name: Governed source filesystem consistency
@@ -163,19 +168,47 @@
             fail_msg: "Diretório temporário do interpretador da origem não removido nem mantido para a liberação; ver samurai_source_remove."
             quiet: true
           when: samurai_source_interpreter_evidence is defined
-    - name: Validate Windows source identity, partition and elevated token
-      ansible.windows.win_powershell:
-        path: "{{ playbook_dir }}/files/samurai_windows_source_preflight.ps1"
-        depth: 8
-        parameters:
-          AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
-          CommandJson: "{{ samurai_consistency_command | to_json }}"
-        error_action: stop
-      register: windows_consistency_result
+    - name: Run the Windows consistency action on the frozen server
       when: samurai_consistency_command.parameters.platform | default('linux') == 'windows_server'
-    - name: Publish measured Windows source preflight
-      ansible.builtin.set_stats:
-        data:
-          samurai_consistency_observation: "{{ windows_consistency_result.result.consistency_observation }}"
-        aggregate: false
-      when: samurai_consistency_command.parameters.platform | default('linux') == 'windows_server'
+      block:
+        - name: Validate Windows source identity, partition and elevated token
+          ansible.windows.win_powershell:
+            path: "{{ playbook_dir }}/files/samurai_windows_source_preflight.ps1"
+            depth: 8
+            parameters:
+              AllowedBuilds: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/samurai_windows_disk_builds.json') | from_json }}"
+              CommandJson: "{{ samurai_consistency_command | to_json }}"
+            error_action: stop
+          register: windows_consistency_result
+        # SYSTEM pertence ao grupo de administradores e abre a sessão local do banco sem levar senha.
+        - name: Start, prove or stop the SQL Server instances that use the data disks
+          become: true
+          become_method: ansible.builtin.runas
+          become_user: SYSTEM
+          ansible.windows.win_powershell:
+            path: "{{ playbook_dir }}/files/samurai_windows_data_units.ps1"
+            depth: 8
+            parameters:
+              CommandJson: "{{ samurai_consistency_command | to_json }}"
+            error_action: stop
+          register: windows_units_result
+          when: samurai_consistency_command.scope.action in ['start_data_units', 'prove_data_units', 'stop_data_units']
+        - name: Publish what was measured on the Windows server
+          ansible.builtin.set_stats:
+            data:
+              samurai_consistency_observation: "{{ windows_consistency_result.result.consistency_observation | combine(windows_units_result.result | default({})) }}"
+            aggregate: false
+      rescue:
+        - name: Record why the Windows action failed
+          ansible.builtin.set_fact:
+            samurai_consistency_failure:
+              stage: "{{ ansible_failed_task.name | default('unknown') }}"
+              reason: "{{ (ansible_failed_result.msg | default('no reason reported', true)) | string | truncate(300, True, '') }}"
+        - name: Publish why the Windows action failed
+          ansible.builtin.set_stats:
+            data:
+              samurai_consistency_failure: "{{ samurai_consistency_failure }}"
+            aggregate: false
+        - name: Fail after publishing the reason
+          ansible.builtin.fail:
+            msg: "{{ samurai_consistency_failure.reason }}"
