@@ -255,6 +255,11 @@
     - ansible_facts.services | default([]) | selectattr('Name', 'match', '(?i)^MSSQL(SERVER|[$].+)$') | list | length > 0
   tags: [inventory_collect, collect, functional]
 
+- name: "[inventory_collect] Measure Windows image validation checks"
+  ansible.builtin.include_tasks: probe_windows_bench.yml
+  when: windows_bench_request is defined
+  tags: [inventory_collect, collect, functional]
+
 - name: "[inventory_collect] Measure WinRM independently of the Windows SSH transport"
   ansible.builtin.include_tasks: observe_ssh_winrm_https.yml
   when: (ansible_connection | default('')) == 'ssh'

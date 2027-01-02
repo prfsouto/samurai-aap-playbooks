@@ -1,0 +1,59 @@
+---
+- name: "[inventory_collect] Check the Windows validation machine without configuring the replacement"
+  tags: [inventory_collect, collect, functional]
+  block:
+    - name: "[inventory_collect] Bind the checks to this SSH collection and the reviewed readers"
+      ansible.builtin.assert:
+        that:
+          - windows_bench_measurement is undefined
+          - inventory_collect_functional.windows_bench is undefined
+          - ansible_connection == 'ssh' and ansible_shell_type == 'powershell'
+          - ansible_host == target_host and target_host == inventory_collect_target_host
+          - ansible_user == target_login_user and target_login_user | length > 0
+          - windows_bench_request.binding == windows_program_usage_request
+          - windows_bench_request.binding.organization_id == (inventory_collect_organization_id | int)
+          - windows_bench_request.binding.samurai_execution_id == samurai_execution_id
+          - windows_bench_request.binding.target_host == target_host
+          - lookup('ansible.builtin.file', role_path + '/files/probe_windows_bench.ps1') | hash('sha256') == windows_bench_request.reader_sha256
+          - lookup('ansible.builtin.file', playbook_dir + '/files/read_windows_winrm_https.ps1') | hash('sha256') == windows_bench_request.winrm_reader_sha256
+        quiet: true
+      no_log: true
+
+    - name: "[inventory_collect] Read the effective local administrator and WSMan settings independently"
+      ansible.windows.win_powershell:
+        script: |
+          param([string]$Login)
+          {{ lookup('ansible.builtin.file', playbook_dir + '/files/read_windows_winrm_https.ps1') }}
+          {{ lookup('ansible.builtin.file', role_path + '/files/probe_windows_bench.ps1') }}
+          $Ansible.Changed = $false
+          $Ansible.Result = Read-BenchChecks $Login
+        parameters:
+          Login: "{{ target_login_user }}"
+        error_action: stop
+      changed_when: false
+      register: windows_bench_measurement
+      timeout: 60
+      ignore_unreachable: true
+      no_log: true
+
+    - name: "[inventory_collect] Require the measured EC2 identity"
+      ansible.builtin.assert:
+        that:
+          - windows_bench_measurement is reachable
+          - windows_bench_measurement.result.instance_id == windows_bench_request.binding.instance_id
+          - windows_bench_measurement.result.private_ip == target_host
+        quiet: true
+      no_log: true
+
+    - name: "[inventory_collect] Publish only the fixed observations and their validation binding"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'windows_bench': {
+             'request': windows_bench_request, 'reading': windows_bench_measurement.result
+          }}) }}
+      no_log: true
+  rescue:
+    - name: "[inventory_collect] Retain independent Windows observations when the bench check is unavailable"
+      ansible.builtin.set_fact:
+        inventory_collect_functional: >-
+          {{ inventory_collect_functional | combine({'windows_bench': {'status': 'unavailable'}}) }}
