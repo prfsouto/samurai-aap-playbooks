@@ -243,6 +243,14 @@
             - samurai_candidate_windows | bool
             - campaign_configuration_source.json.sql_server is defined
 
+        - name: "Keep IIS stopped when its sites start only after the switch"
+          ansible.builtin.include_tasks: tasks/campaign_iis_wait.yml
+          vars:
+            iis_wait_record: "{{ campaign_configuration_source.json.iis_wait }}"
+          when:
+            - samurai_candidate_windows | bool
+            - campaign_configuration_source.json.iis_wait is defined
+
         - name: "Open and perform final delta"
           when: campaign_copies | bool
           block:

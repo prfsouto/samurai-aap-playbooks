@@ -1,0 +1,34 @@
+---
+# The sites need the data disks, which still belong to the source. Until the switch this server must not answer
+# with the default page of the image.
+- name: Require the IIS wait authorized for this new server
+  ansible.builtin.assert:
+    that:
+      - samurai_candidate_windows is sameas true
+      - samurai_destination_provider == 'aws'
+      - samurai_commit_barrier_passed is sameas false
+      - campaign_iis_waiting is undefined
+      - campaign_iis_receipt is undefined
+      - iis_wait_record is mapping
+      - iis_wait_record.schema == 'samurai.windows_iis_wait/v1'
+      - iis_wait_record.organization_id is integer and iis_wait_record.organization_id == organization_id | int
+      - iis_wait_record.execution_id == samurai_execution_id
+      - iis_wait_record.source_instance_id == samurai_source_instance_id
+      - iis_wait_record.candidate_instance_id == replacement.instance_id
+      - replacement.instance_id != samurai_source_instance_id
+    fail_msg: The IIS wait is not bound to this new server
+    quiet: true
+
+- name: Keep IIS stopped until the data disks belong to this server
+  ansible.windows.win_powershell:
+    path: "{{ playbook_dir }}/files/hold_windows_services.ps1"
+    parameters:
+      Services: [W3SVC, WAS]
+    error_action: stop
+  register: campaign_iis_waiting
+
+- name: Retain the stopped IIS services for this member
+  ansible.builtin.set_fact:
+    campaign_iis_receipt: >-
+      {{ iis_wait_record | combine({'schema': 'samurai.windows_iis_waiting/v1',
+                                    'services': campaign_iis_waiting.result.services}) }}
