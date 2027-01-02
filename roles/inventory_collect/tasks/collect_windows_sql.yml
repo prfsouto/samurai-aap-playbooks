@@ -125,3 +125,13 @@
     - ansible_facts.samurai_windows_sql.observation.instances | rejectattr('status', 'equalto', 'observed') | list | length == 0
     - ansible_facts.samurai_windows_program_usage.sha256 is defined
   tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Read what the same SQL instances need to start on another machine"
+  ansible.builtin.include_tasks: collect_windows_sql_portability.yml
+  when:
+    - windows_sql_portability_reader_sha256 is defined
+    - windows_sql_inventory_request.instance_ref is not none
+    - ansible_facts.samurai_windows_sql.observation.discovery == 'observed'
+    - ansible_facts.samurai_windows_sql.observation.instances | length > 0
+    - ansible_facts.samurai_windows_sql.observation.instances | rejectattr('status', 'equalto', 'observed') | list | length == 0
+  tags: [inventory_collect, collect, functional]
