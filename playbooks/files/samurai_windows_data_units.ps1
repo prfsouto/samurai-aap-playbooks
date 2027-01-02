@@ -111,9 +111,11 @@ function Set-SqlSettings([string]$Unit, [string]$Key, $Source) {
     }
     $options = @("-d$($Source.startup.data)", "-e$errorLog", "-l$($Source.startup.log)") +
         @($Source.startup.trace_flags | ForEach-Object { "-T$_" })
-    foreach ($name in $names) { Remove-ItemProperty -LiteralPath $startup -Name $name }
     for ($index = 0; $index -lt $options.Count; $index++) {
         New-ItemProperty -LiteralPath $startup -Name "SQLArg$index" -Value $options[$index] -PropertyType String -Force | Out-Null
+    }
+    foreach ($name in $names | Where-Object { [int]$_.Substring(6) -ge $options.Count }) {
+        Remove-ItemProperty -LiteralPath $startup -Name $name
     }
     $folders = [ordered]@{DefaultData = $Source.folders.data; DefaultLog = $Source.folders.log; BackupDirectory = $Source.folders.backup}
     foreach ($name in $folders.Keys) {
@@ -172,10 +174,10 @@ function Start-SqlOnCandidate($Unit) {
     Set-Service -Name $name -StartupType Manual
     Stop-Unit $name
     Set-SqlSettings $name $key $source
-    # One connection, and only this application: local administrators are sysadmin just for this start.
-    Start-Unit $name $key @('-mSamurAI')
     $session = $null
     try {
+        # One connection, and only this application: local administrators are sysadmin just for this start.
+        Start-Unit $name $key @('-mSamurAI')
         $session = Open-Sql $name
         Wait-SqlDatabases $session ([int]$source.databases)
         Invoke-Sql $session @'
@@ -192,14 +194,20 @@ IF EXISTS (SELECT 1 FROM sys.credentials)
 ALTER SERVICE MASTER KEY FORCE REGENERATE;
 '@
         $integrity = Test-SqlIntegrity $session
-    } catch { throw "$name opened the data and did not pass: $($_.Exception.GetBaseException().Message)" }
+    } catch { throw "$name did not pass the check of its data: $($_.Exception.GetBaseException().Message)" }
     finally {
         if ($session) { $session.Dispose() }
         Stop-Unit $name
     }
+    try {
+        Start-Unit $name $key
+        Start-SqlCompanions $source
+    } catch {
+        # Nobody writes here while the replacement waits for a person: a rollback would lose those rows.
+        Stop-Unit $name
+        throw
+    }
     Set-Service -Name $name -StartupType $(if ($Unit.enablement -ceq 'enabled') { 'Automatic' } else { 'Manual' })
-    Start-Unit $name $key
-    Start-SqlCompanions $source
     return @{unit = $name; active_state = 'active'; enabled = [string]$Unit.enablement; database = $integrity}
 }
 
@@ -245,7 +253,10 @@ SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS build, CONVER
     return $row
 }
 
-if (!$units -or @($units | Where-Object { [string]$_.unit -notmatch '^MSSQL(?:SERVER|\$[A-Z][A-Z0-9_$#]{0,15})$' -or !$_.settings })) {
+$instance = '(?:\$[A-Z][A-Z0-9_$#]{0,15})'
+$companion = "^(?:SQLSERVERAGENT|SQLBROWSER|SQLWRITER|SQLAGENT$instance|(?:SQLTELEMETRY|MSSQLFDLAUNCHER)${instance}?)`$"
+if (!$units -or @($units | Where-Object { [string]$_.unit -notmatch "^MSSQL(?:SERVER|$instance)`$" -or !$_.settings -or
+        @($_.settings.services | Where-Object { [string]$_.name -notmatch $companion }) })) {
     throw 'The data unit order does not describe a SQL Server instance.'
 }
 $rows = @(foreach ($unit in $units) {
