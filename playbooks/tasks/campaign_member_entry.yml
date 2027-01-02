@@ -44,7 +44,8 @@
              'data_sync_destination_volume_id', 'data_sync_system_copy', 'data_sync_windows_devices',
              'data_sync_windows_health', 'data_sync_windows_validation_disks', 'data_sync_windows_verify_clock',
              'campaign_file_tree_receipt', 'campaign_local_accounts_receipt', 'campaign_configuration_receipt',
-             'campaign_configuration_source', 'campaign_winrm_https_receipt', 'winrm_record'
+             'campaign_configuration_source', 'campaign_winrm_https_receipt', 'winrm_record',
+             'campaign_sql_receipt', 'campaign_sql_waiting', 'sql_record', 'windows_sql_completion'
           ]) | length == 0
       - samurai_campaign_member.samurai_commit_barrier_passed is sameas false
       - samurai_commit_barrier_passed is sameas false

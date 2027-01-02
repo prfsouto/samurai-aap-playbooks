@@ -1,0 +1,56 @@
+---
+# The image brings only the SQL Server binaries. Each instance gets its configuration on this machine and then waits
+# stopped: its databases are on the disks of the source, which still writes there.
+- name: Require the SQL Server instances approved for this new server
+  ansible.builtin.assert:
+    that:
+      - samurai_candidate_windows is sameas true
+      - samurai_destination_provider == 'aws'
+      - samurai_commit_barrier_passed is sameas false
+      - windows_sql_completion is undefined
+      - campaign_sql_waiting is undefined
+      - campaign_sql_receipt is undefined
+      - sql_record is mapping
+      - sql_record.schema == 'samurai.windows_sql_replacement/v1'
+      - sql_record.organization_id is integer and sql_record.organization_id == organization_id | int
+      - sql_record.execution_id == samurai_execution_id
+      - sql_record.source_instance_id == samurai_source_instance_id
+      - sql_record.candidate_instance_id == replacement.instance_id
+      - replacement.instance_id != samurai_source_instance_id
+      - sql_record.services | length > 0
+      - sql_record.services | reject('match', '^MSSQL(SERVER|[$][A-Z][A-Z0-9_$#]{0,15})$') | list | length == 0
+    fail_msg: The SQL Server instances are not bound to this new server
+    quiet: true
+
+- name: Configure each instance while the source keeps serving
+  ansible.builtin.include_role:
+    name: windows_sql_server
+    tasks_from: complete
+  vars:
+    windows_sql_services: "{{ sql_record.services }}"
+    windows_sql_machine_id: "{{ replacement.instance_id }}"
+
+- name: Keep each instance stopped until the data disks belong to this server
+  ansible.windows.win_powershell:
+    script: |
+      param([string[]]$Services)
+      $waiting = foreach ($name in $Services) {
+          $service = Get-Service -Name $name
+          # SQL Server Agent starts the instance it depends on, so it waits too.
+          foreach ($item in @($service) + @($service.DependentServices)) { Set-Service -Name $item.Name -StartupType Manual }
+          Stop-Service -Name $name -Force
+          $service = Get-Service -Name $name
+          if ($service.Status -ne 'Stopped' -or $service.StartType -ne 'Manual') { throw "$name did not stop on the new server." }
+          @{ name = $name; state = [string]$service.Status; mode = [string]$service.StartType }
+      }
+      $Ansible.Result = @{ services = @($waiting) }
+    parameters:
+      Services: "{{ sql_record.services }}"
+    error_action: stop
+  register: campaign_sql_waiting
+
+- name: Retain the measured instances for this member
+  ansible.builtin.set_fact:
+    campaign_sql_receipt: >-
+      {{ sql_record | combine({'schema': 'samurai.windows_sql_receipt/v1',
+                               'services': campaign_sql_waiting.result.services}) }}
