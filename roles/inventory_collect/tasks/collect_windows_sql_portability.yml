@@ -1,0 +1,40 @@
+---
+- name: "[inventory_collect] Verify the SQL portability reader and its SQL observation"
+  ansible.builtin.assert:
+    that:
+      - inventory_collect_sql_portability_raw is undefined and _sql_portability is undefined
+      - ansible_facts.samurai_windows_sql_portability is undefined
+      - lookup('ansible.builtin.file', role_path ~ '/files/collect_windows_sql_portability.ps1') | hash('sha256') == windows_sql_portability_reader_sha256
+      - ansible_facts.samurai_windows_sql.binding == windows_sql_inventory_request
+    quiet: true
+  no_log: true
+  tags: [inventory_collect, collect, functional]
+
+- name: "[inventory_collect] Read what each SQL Server instance needs to start on another machine"
+  block:
+    - name: Observe startup files, network and key counts without changing the instance
+      ansible.windows.win_shell: "{{ lookup('ansible.builtin.file', role_path ~ '/files/collect_windows_sql_portability.ps1') }}"
+      register: inventory_collect_sql_portability_raw
+      changed_when: false
+      timeout: 90
+      no_log: true
+    - name: Bind the observation to the same SQL inventory
+      vars:
+        _sql_portability:
+          schema: samurai.windows_sql_portability/v1
+          binding: "{{ windows_sql_inventory_request }}"
+          collector_sha256: "{{ windows_sql_portability_reader_sha256 }}"
+          inventory_sha256: "{{ ansible_facts.samurai_windows_sql.sha256 }}"
+          observation: "{{ inventory_collect_sql_portability_raw.stdout | from_json }}"
+      ansible.builtin.set_fact:
+        ansible_facts: >-
+          {{ ansible_facts | combine({'samurai_windows_sql_portability': _sql_portability | combine({
+             'sha256': _sql_portability | to_json(ensure_ascii=True, sort_keys=True, separators=[',', ':']) | hash('sha256')
+           })}) }}
+      no_log: true
+  rescue:
+    - name: Preserve the other inventory without the SQL portability
+      ansible.builtin.set_fact:
+        ansible_facts: "{{ ansible_facts | combine({'samurai_windows_sql_portability': {'status': 'unavailable'}}) }}"
+      no_log: true
+  tags: [inventory_collect, collect, functional]
